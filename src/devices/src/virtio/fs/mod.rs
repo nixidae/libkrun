@@ -86,7 +86,7 @@ pub enum PermissionSemantics {
     LinuxComplete = 0,
     /// Report ownership as the requesting guest process's uid and gid, ignore ownership
     /// changes, and store permission bits on the host without extended attributes or idmaps.
-    /// Unsupported on Linux hosts.
+    /// On a Linux host every file is created as the server's own user.
     LinuxSimplified = 1,
 }
 

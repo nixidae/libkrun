@@ -119,9 +119,6 @@ impl Fs {
     }
 
     pub fn set_permission_semantics(&mut self, semantics: PermissionSemantics) -> bool {
-        if cfg!(target_os = "linux") && matches!(semantics, PermissionSemantics::LinuxSimplified) {
-            return false;
-        }
         let Some(cfg) = self.passthrough_cfg.as_mut() else {
             return false;
         };
@@ -345,7 +342,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
     fn permission_changes_update_ownership_caching_and_idmap_support() {
         let mut fs = filesystem(Some("/".to_owned()));
         for semantics in [
@@ -401,7 +397,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
     fn permission_changes_preserve_cache_policy() {
         let mut fs = filesystem(Some("/".to_owned()));
         assert!(fs.set_cache_policy(CachePolicy::Always));
@@ -429,7 +424,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
     fn constructors_apply_the_selected_permission_semantics() {
         let fs = Fs::new(
             "shared".to_owned(),
@@ -448,40 +442,5 @@ mod tests {
         assert_eq!(cfg.attr_timeout, Duration::ZERO);
         assert!(!cfg.xattr);
         assert!(!fs.allow_idmap);
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn unsupported_permission_changes_preserve_configuration() {
-        let mut fs = filesystem(Some("/".to_owned()));
-        let attr_timeout = Duration::from_millis(123);
-        fs.passthrough_cfg.as_mut().unwrap().attr_timeout = attr_timeout;
-
-        assert!(!fs.set_permission_semantics(PermissionSemantics::LinuxSimplified));
-
-        let cfg = fs.passthrough_cfg.as_ref().unwrap();
-        assert!(matches!(cfg.semantics, PermissionSemantics::LinuxComplete));
-        assert_eq!(cfg.attr_timeout, attr_timeout);
-        assert!(cfg.xattr);
-        assert!(fs.allow_idmap);
-        assert!(fs.set_permission_semantics(PermissionSemantics::LinuxComplete));
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn constructors_reject_unsupported_permission_semantics() {
-        let result = Fs::new(
-            "shared".to_owned(),
-            PermissionSemantics::LinuxSimplified,
-            Some("/".to_owned()),
-            Arc::new(AtomicI32::new(0)),
-            false,
-            Vec::new(),
-        );
-
-        assert!(matches!(
-            result,
-            Err(FsError::UnsupportedPermissionSemantics)
-        ));
     }
 }
