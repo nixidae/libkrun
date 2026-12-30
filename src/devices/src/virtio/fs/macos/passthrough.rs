@@ -13,7 +13,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::ptr::{from_mut, null_mut, read_unaligned};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
@@ -74,15 +74,20 @@ struct InodeData {
     inode: Inode,
     ino: u64,
     dev: i32,
+    /// The file type on the host, whatever the override attribute shows.
+    host_type: libc::mode_t,
     refcount: AtomicU64,
-    unlinked_fd: AtomicI64,
+    /// Opens the inode once its last name is gone.
+    unlinked_fd: Mutex<Option<Arc<OwnedFd>>>,
     // Each guest process that maps a file keeps its own handle open, so the read-only handles of
     // an inode share one host file instead of holding one descriptor each.
     read_only_file: Mutex<Weak<RwLock<File>>>,
 }
 
 enum InodeHandle {
-    Fd(RawFd),
+    /// A descriptor, and its owner when that is the inode: another request may forget the inode, or
+    /// give it another descriptor, while this one is in use.
+    Fd(RawFd, Option<Arc<OwnedFd>>),
     Path(CString),
 }
 
@@ -480,7 +485,7 @@ fn set_xattr_stat(
         format!("{}:{}:0{:o}", owner.0, owner.1, mode)
     } else {
         let (orig_uid, orig_gid, orig_mode) = match file {
-            InodeHandle::Fd(fd) => get_xattr_fstat(*fd, st)?,
+            InodeHandle::Fd(fd, _) => get_xattr_fstat(*fd, st)?,
             InodeHandle::Path(c_path) => get_xattr_lstat(c_path, st)?,
         };
 
@@ -525,7 +530,7 @@ fn set_xattr_stat(
                 options,
             )
         },
-        InodeHandle::Fd(fd) => unsafe {
+        InodeHandle::Fd(fd, _) => unsafe {
             libc::fsetxattr(
                 *fd,
                 XATTR_KEY.as_ptr() as *const i8,
@@ -544,6 +549,18 @@ fn set_xattr_stat(
     }
 }
 
+/// chmod(2) that changes a symlink itself, never what it names.
+fn lchmod(path: &CStr, mode: libc::mode_t) -> libc::c_int {
+    unsafe {
+        libc::fchmodat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            mode,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    }
+}
+
 fn set_host_stat(
     file: &InodeHandle,
     _owner: Option<(u32, u32)>,
@@ -554,8 +571,8 @@ fn set_host_stat(
 
     if let Some(mode) = mode {
         let res = match file {
-            InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), mode as u16) },
-            InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, mode as u16) },
+            InodeHandle::Path(path) => lchmod(path, mode as u16),
+            InodeHandle::Fd(fd, _) => unsafe { libc::fchmod(*fd, mode as u16) },
         };
 
         if res < 0 {
@@ -658,6 +675,16 @@ fn lstat(
     c_path: &CString,
     host: bool,
 ) -> io::Result<bindings::stat64> {
+    lstat_typed(ctx, ownership, c_path, host).map(|(st, _)| st)
+}
+
+/// `lstat`, and the file type on the host, which the override attribute can hide.
+fn lstat_typed(
+    ctx: &Context,
+    ownership: Ownership,
+    c_path: &CString,
+    host: bool,
+) -> io::Result<(bindings::stat64, libc::mode_t)> {
     let mut st = MaybeUninit::<bindings::stat64>::zeroed();
 
     // Safe because the kernel will only write data in `st` and we check the return
@@ -666,25 +693,26 @@ fn lstat(
     if res >= 0 {
         // Safe because the kernel guarantees that the struct is now fully initialized.
         let mut st = unsafe { st.assume_init() };
+        let host_type = st.st_mode & libc::S_IFMT;
         if !host {
             match ownership {
                 Ownership::Xattr => {
                     let (uid, gid, mode) = get_xattr_lstat(c_path, st)?;
-                    stat_xattr_common(&mut st, uid, gid, mode)
+                    Ok((stat_xattr_common(&mut st, uid, gid, mode)?, host_type))
                 }
                 Ownership::Requester => {
                     st.st_uid = ctx.uid;
                     st.st_gid = ctx.gid;
-                    Ok(st)
+                    Ok((st, host_type))
                 }
                 Ownership::Fixed(uid, gid) => {
                     st.st_uid = uid;
                     st.st_gid = gid;
-                    Ok(st)
+                    Ok((st, host_type))
                 }
             }
         } else {
-            Ok(st)
+            Ok((st, host_type))
         }
     } else {
         Err(linux_error(io::Error::last_os_error()))
@@ -698,7 +726,7 @@ fn istat(
     host: bool,
 ) -> io::Result<bindings::stat64> {
     match ihandle {
-        InodeHandle::Fd(fd) => fstat(ctx, ownership, *fd, host),
+        InodeHandle::Fd(fd, _) => fstat(ctx, ownership, *fd, host),
         InodeHandle::Path(c_path) => lstat(ctx, ownership, c_path, host),
     }
 }
@@ -818,7 +846,8 @@ pub struct PassthroughFs {
     handles: RwLock<BTreeMap<Handle, Arc<HandleData>>>,
     next_handle: AtomicU64,
 
-    map_windows: Mutex<HashMap<u64, u64>>,
+    /// By guest address: the host address and the length of the mapping there.
+    map_windows: Mutex<HashMap<u64, (u64, u64)>>,
 
     // Whether writeback caching is enabled for this directory. This will only be true when
     // `cfg.writeback` is true and `init` was called with `FsOptions::WRITEBACK_CACHE`.
@@ -934,9 +963,9 @@ impl PassthroughFs {
         debug!("inode_to_handle: path={}", cstr.to_string_lossy());
 
         if supports_fd {
-            let unlinked_fd = data.unlinked_fd.load(Ordering::Acquire);
-            if unlinked_fd >= 0 {
-                return Ok(InodeHandle::Fd(unlinked_fd as RawFd));
+            let unlinked_fd = data.unlinked_fd.lock().unwrap().clone();
+            if let Some(owner) = unlinked_fd {
+                return Ok(InodeHandle::Fd(owner.as_raw_fd(), Some(owner)));
             }
         }
 
@@ -956,6 +985,10 @@ impl PassthroughFs {
             .get(&parent)
             .cloned()
             .ok_or_else(ebadf)?;
+        // The host's kernel follows a symlink in the middle of a path.
+        if data.host_type == libc::S_IFLNK {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ENOTDIR)));
+        }
 
         let cstr = CString::new(format!(
             "/.vol/{}/{}/{}",
@@ -993,11 +1026,11 @@ impl PassthroughFs {
             InodeHandle::Path(c_path) => unsafe {
                 libc::open(
                     c_path.as_ptr(),
-                    (flags | libc::O_CLOEXEC) & (!libc::O_NOFOLLOW) & (!libc::O_EXLOCK),
+                    (flags | libc::O_CLOEXEC | libc::O_NOFOLLOW) & !libc::O_EXLOCK,
                 )
             },
             // Check if we have recently unlinked the inode and kept open a file descriptor to it.
-            InodeHandle::Fd(fd) => unsafe { libc::dup(fd) },
+            InodeHandle::Fd(fd, _) => unsafe { libc::dup(fd) },
         };
         if fd < 0 {
             return Err(linux_error(io::Error::last_os_error()));
@@ -1097,7 +1130,7 @@ impl PassthroughFs {
         // If O_TRUNC and kill_priv (OPEN_KILL_SUIDGID), clear security.capability and suid/sgid
         if (flags & libc::O_TRUNC) != 0 && kill_priv {
             let fd = file.read().unwrap().as_raw_fd();
-            let ihandle = InodeHandle::Fd(fd);
+            let ihandle = InodeHandle::Fd(fd, None);
 
             remove_security_capability(&ihandle);
 
@@ -1185,7 +1218,7 @@ impl PassthroughFs {
         let ihandle = self.inode_to_handle(inode, true)?;
         let st = match ihandle {
             InodeHandle::Path(c_path) => lstat(ctx, self.cfg.ownership(), &c_path, false)?,
-            InodeHandle::Fd(fd) => fstat(ctx, self.cfg.ownership(), fd, false)?,
+            InodeHandle::Fd(fd, _) => fstat(ctx, self.cfg.ownership(), fd, false)?,
         };
 
         Ok((st, self.cfg.attr_timeout))
@@ -1211,19 +1244,11 @@ impl PassthroughFs {
             ino: st.st_ino,
             dev: st.st_dev,
         };
-        // Hold the read lock across the swap: dropping it earlier would let a
-        // concurrent `forget` remove this inode (closing its then-`-1`
-        // `unlinked_fd`) between our lookup and swap, leaking the fd we store.
         let inodes = self.inodes.read().unwrap();
         if let Some(data) = inodes.get_alt(&altkey) {
-            // Swap rather than store so that if this inode already had a
-            // preserved fd (e.g. another hard link was unlinked/overwritten
-            // earlier), we recover and close it instead of leaking it.
-            let old_fd = data.unlinked_fd.swap(unlinked_fd as i64, Ordering::AcqRel);
-            if old_fd >= 0 {
-                unsafe { libc::close(old_fd as RawFd) };
-            }
-            // The tracked inode now owns `unlinked_fd` (closed in `forget_one`).
+            // Safe because the caller gives the descriptor away with `Ok(true)`.
+            let owned = unsafe { OwnedFd::from_raw_fd(unlinked_fd) };
+            *data.unlinked_fd.lock().unwrap() = Some(Arc::new(owned));
             Ok(true)
         } else {
             // No tracked inode for this (dev, ino): the caller keeps ownership
@@ -1248,7 +1273,7 @@ impl PassthroughFs {
                     true,
                 )
             },
-            InodeHandle::Fd(fd) => (fd, false),
+            InodeHandle::Fd(fd, _) => (fd, false),
         };
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -1323,7 +1348,7 @@ impl PassthroughFs {
         if fd < 0 {
             Err(linux_error(io::Error::last_os_error()))
         } else {
-            let ihandle = InodeHandle::Fd(fd);
+            let ihandle = InodeHandle::Fd(fd, None);
 
             // Set security context
             if let Some(secctx) = extensions.secctx {
@@ -1428,7 +1453,7 @@ fn do_set_secctx(file: &InodeHandle, secctx: &SecContext, options: i32) -> io::R
                 options,
             )
         },
-        InodeHandle::Fd(fd) => unsafe {
+        InodeHandle::Fd(fd, _) => unsafe {
             libc::fsetxattr(
                 *fd,
                 secctx.name.as_ptr(),
@@ -1465,7 +1490,7 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
     let mut st = MaybeUninit::<bindings::stat64>::zeroed();
     let ret = match file {
         InodeHandle::Path(path) => unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) },
-        InodeHandle::Fd(fd) => unsafe { libc::fstat(*fd, st.as_mut_ptr()) },
+        InodeHandle::Fd(fd, _) => unsafe { libc::fstat(*fd, st.as_mut_ptr()) },
     };
     if ret < 0 {
         return Err(linux_error(io::Error::last_os_error()));
@@ -1474,8 +1499,8 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
 
     let tmp_mode = st.st_mode | libc::S_IWUSR;
     let ret = match file {
-        InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), tmp_mode) },
-        InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, tmp_mode) },
+        InodeHandle::Path(path) => lchmod(path, tmp_mode),
+        InodeHandle::Fd(fd, _) => unsafe { libc::fchmod(*fd, tmp_mode) },
     };
     if ret < 0 {
         let err = io::Error::last_os_error();
@@ -1486,8 +1511,8 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
     let secctx_ret = do_set_secctx(file, &secctx, options);
 
     let ret = match file {
-        InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), st.st_mode) },
-        InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, st.st_mode) },
+        InodeHandle::Path(path) => lchmod(path, st.st_mode),
+        InodeHandle::Fd(fd, _) => unsafe { libc::fchmod(*fd, st.st_mode) },
     };
     if ret < 0 {
         error!(
@@ -1506,9 +1531,13 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
 fn remove_security_capability(file: &InodeHandle) {
     let ret = match file {
         InodeHandle::Path(path) => unsafe {
-            libc::removexattr(path.as_ptr(), SECURITY_CAPABILITY.as_ptr() as *const i8, 0)
+            libc::removexattr(
+                path.as_ptr(),
+                SECURITY_CAPABILITY.as_ptr() as *const i8,
+                libc::XATTR_NOFOLLOW,
+            )
         },
-        InodeHandle::Fd(fd) => unsafe {
+        InodeHandle::Fd(fd, _) => unsafe {
             libc::fremovexattr(*fd, SECURITY_CAPABILITY.as_ptr() as *const i8, 0)
         },
     };
@@ -1560,12 +1589,6 @@ fn forget_one(
                 == refcount
             {
                 if new_count == 0 {
-                    // If we have unlinked this inode, we have opened a file descriptor to be
-                    // able to operate on it without a path. Close it now.
-                    let fd = data.unlinked_fd.load(Ordering::Acquire);
-                    if fd >= 0 {
-                        unsafe { libc::close(fd as RawFd) };
-                    }
                     // We just removed the last refcount for this inode. There's no need for an
                     // acquire fence here because we hold a write lock on the inode map and any
                     // thread that is waiting to do a forget on the same inode will have to wait
@@ -1630,8 +1653,9 @@ impl FileSystem for PassthroughFs {
                 inode: fuse::ROOT_ID,
                 ino: st.st_ino,
                 dev: st.st_dev,
+                host_type: libc::S_IFDIR,
                 refcount: AtomicU64::new(2),
-                unlinked_fd: AtomicI64::new(-1),
+                unlinked_fd: Mutex::new(None),
                 read_only_file: Mutex::new(Weak::new()),
             }),
         );
@@ -1670,7 +1694,7 @@ impl FileSystem for PassthroughFs {
             InodeHandle::Path(c_path) => unsafe {
                 bindings::statvfs64(c_path.as_ptr(), out.as_mut_ptr())
             },
-            InodeHandle::Fd(fd) => unsafe { bindings::fstatvfs64(fd, out.as_mut_ptr()) },
+            InodeHandle::Fd(fd, _) => unsafe { bindings::fstatvfs64(fd, out.as_mut_ptr()) },
         };
         if res == 0 {
             // Safe because the kernel guarantees that `out` has been initialized.
@@ -1690,7 +1714,7 @@ impl FileSystem for PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let c_path = self.name_to_path(parent, name)?;
-        let st = lstat(&ctx, self.cfg.ownership(), &c_path, false)?;
+        let (st, host_type) = lstat_typed(&ctx, self.cfg.ownership(), &c_path, false)?;
 
         debug!(
             "lookup: inode={} path={}",
@@ -1732,8 +1756,9 @@ impl FileSystem for PassthroughFs {
                     inode,
                     ino: st.st_ino,
                     dev: st.st_dev,
+                    host_type,
                     refcount: AtomicU64::new(1),
-                    unlinked_fd: AtomicI64::new(-1),
+                    unlinked_fd: Mutex::new(None),
                     read_only_file: Mutex::new(Weak::new()),
                 }),
             );
@@ -1978,7 +2003,7 @@ impl FileSystem for PassthroughFs {
         if fd < 0 {
             return Err(linux_error(io::Error::last_os_error()));
         }
-        let ihandle = InodeHandle::Fd(fd);
+        let ihandle = InodeHandle::Fd(fd, None);
 
         if complete
             && let Err(e) = set_stat(
@@ -2105,7 +2130,7 @@ impl FileSystem for PassthroughFs {
         // If write succeeded and kill_priv is set, clear security.capability and suid/sgid
         if result.is_ok() && kill_priv {
             let fd = f.as_raw_fd();
-            let ihandle = InodeHandle::Fd(fd);
+            let ihandle = InodeHandle::Fd(fd, None);
 
             remove_security_capability(&ihandle);
 
@@ -2159,7 +2184,7 @@ impl FileSystem for PassthroughFs {
                 .ok_or_else(ebadf)?;
 
             let fd = hd.file.write().unwrap().as_raw_fd();
-            InodeHandle::Fd(fd)
+            InodeHandle::Fd(fd, None)
         } else {
             self.inode_to_handle(inode, true)?
         };
@@ -2212,7 +2237,7 @@ impl FileSystem for PassthroughFs {
         if valid.contains(SetattrValid::SIZE) {
             // Safe because this doesn't modify any memory and we check the return value.
             match ihandle {
-                InodeHandle::Fd(fd) => {
+                InodeHandle::Fd(fd, _) => {
                     let res = unsafe { libc::ftruncate(fd, attr.st_size) };
                     if res < 0 {
                         return Err(linux_error(io::Error::last_os_error()));
@@ -2245,7 +2270,7 @@ impl FileSystem for PassthroughFs {
                     //
                     // Do this here even if it means duplicating the code above to be able to
                     // reuse the FD we just opened, thus reducing the number of syscalls.
-                    let ihandle = InodeHandle::Fd(f.as_raw_fd());
+                    let ihandle = InodeHandle::Fd(f.as_raw_fd(), None);
                     remove_security_capability(&ihandle);
                     let st = istat(&ctx, self.cfg.ownership(), &ihandle, false)?;
                     let new_mode = clear_suid_sgid(st.st_mode as u32);
@@ -2291,7 +2316,7 @@ impl FileSystem for PassthroughFs {
 
             // Safe because this doesn't modify any memory and we check the return value.
             let res = match ihandle {
-                InodeHandle::Fd(fd) => unsafe { libc::futimens(fd, tvs.as_ptr()) },
+                InodeHandle::Fd(fd, _) => unsafe { libc::futimens(fd, tvs.as_ptr()) },
                 InodeHandle::Path(c_path) => unsafe {
                     let fd = libc::open(c_path.as_ptr(), libc::O_SYMLINK | libc::O_CLOEXEC);
                     let res = libc::futimens(fd, tvs.as_ptr());
@@ -2363,7 +2388,7 @@ impl FileSystem for PassthroughFs {
                         grabbed
                     }
                 }
-                Ok(InodeHandle::Fd(newdir_fd)) => self.grab_unlinked_fd(newdir_fd, newname).ok(),
+                Ok(InodeHandle::Fd(newdir_fd, _)) => self.grab_unlinked_fd(newdir_fd, newname).ok(),
                 Err(_) => None,
             }
         } else {
@@ -2405,7 +2430,7 @@ impl FileSystem for PassthroughFs {
                         && let Err(e) = set_stat(
                             &ctx,
                             self.cfg.semantics,
-                            &InodeHandle::Fd(fd),
+                            &InodeHandle::Fd(fd, None),
                             None,
                             None,
                             Some((libc::S_IFCHR | 0o600) as u32),
@@ -2462,12 +2487,21 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<Entry> {
         let orig_c_path = match self.inode_to_handle(inode, false)? {
             InodeHandle::Path(c_path) => c_path,
-            InodeHandle::Fd(_) => return Err(ebadf()),
+            InodeHandle::Fd(_, _) => return Err(ebadf()),
         };
         let link_c_path = self.name_to_path(newparent, newname)?;
 
+        // Not link(2), which follows a symlink on macOS.
         // Safe because this doesn't modify any memory and we check the return value.
-        let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
+        let res = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                orig_c_path.as_ptr(),
+                libc::AT_FDCWD,
+                link_c_path.as_ptr(),
+                0,
+            )
+        };
         if res == 0 {
             self.lookup(ctx, newparent, newname)
         } else {
@@ -2527,7 +2561,7 @@ impl FileSystem for PassthroughFs {
                     buf.len(),
                 )
             },
-            InodeHandle::Fd(fd) => unsafe {
+            InodeHandle::Fd(fd, _) => unsafe {
                 libc::freadlink(fd, buf.as_mut_ptr() as *mut libc::c_char, buf.len()) as isize
             },
         };
@@ -2613,7 +2647,7 @@ impl FileSystem for PassthroughFs {
     fn access(&self, ctx: Context, inode: Inode, mask: u32) -> io::Result<()> {
         let st = match self.inode_to_handle(inode, true)? {
             InodeHandle::Path(c_path) => lstat(&ctx, self.cfg.ownership(), &c_path, false)?,
-            InodeHandle::Fd(fd) => fstat(&ctx, self.cfg.ownership(), fd, false)?,
+            InodeHandle::Fd(fd, _) => fstat(&ctx, self.cfg.ownership(), fd, false)?,
         };
 
         let mode = mask as i32 & (libc::R_OK | libc::W_OK | libc::X_OK);
@@ -2707,10 +2741,10 @@ impl FileSystem for PassthroughFs {
                     value.as_ptr() as *const libc::c_void,
                     value.len(),
                     0,
-                    mflags as libc::c_int,
+                    mflags | libc::XATTR_NOFOLLOW,
                 )
             },
-            InodeHandle::Fd(fd) => unsafe {
+            InodeHandle::Fd(fd, _) => unsafe {
                 libc::fsetxattr(
                     fd,
                     name.as_ptr(),
@@ -2762,7 +2796,7 @@ impl FileSystem for PassthroughFs {
                         std::ptr::null_mut(),
                         size as libc::size_t,
                         0,
-                        0,
+                        libc::XATTR_NOFOLLOW,
                     )
                 } else {
                     libc::getxattr(
@@ -2771,11 +2805,11 @@ impl FileSystem for PassthroughFs {
                         buf.as_mut_ptr() as *mut libc::c_void,
                         size as libc::size_t,
                         0,
-                        0,
+                        libc::XATTR_NOFOLLOW,
                     )
                 }
             },
-            InodeHandle::Fd(fd) => unsafe {
+            InodeHandle::Fd(fd, _) => unsafe {
                 if size == 0 {
                     libc::fgetxattr(
                         fd,
@@ -2823,10 +2857,10 @@ impl FileSystem for PassthroughFs {
                     c_path.as_ptr(),
                     buf.as_mut_ptr() as *mut libc::c_char,
                     512,
-                    0,
+                    libc::XATTR_NOFOLLOW,
                 )
             },
-            InodeHandle::Fd(fd) => unsafe {
+            InodeHandle::Fd(fd, _) => unsafe {
                 libc::flistxattr(fd, buf.as_mut_ptr() as *mut libc::c_char, 512, 0)
             },
         };
@@ -2892,9 +2926,9 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = match self.inode_to_handle(inode, true)? {
             InodeHandle::Path(c_path) => unsafe {
-                libc::removexattr(c_path.as_ptr(), name.as_ptr(), 0)
+                libc::removexattr(c_path.as_ptr(), name.as_ptr(), libc::XATTR_NOFOLLOW)
             },
-            InodeHandle::Fd(fd) => unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) },
+            InodeHandle::Fd(fd, _) => unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) },
         };
         if res == 0 {
             Ok(())
@@ -3160,7 +3194,7 @@ impl FileSystem for PassthroughFs {
         self.map_windows
             .lock()
             .unwrap()
-            .insert(guest_addr, host_addr as u64);
+            .insert(guest_addr, (host_addr as u64, len));
 
         Ok(())
     }
@@ -3182,9 +3216,16 @@ impl FileSystem for PassthroughFs {
             if (req.moffset + req.len) > shm_size {
                 return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
             }
-            let host_addr = match self.map_windows.lock().unwrap().remove(&guest_addr) {
-                Some(a) => a,
-                None => return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL))),
+            // The mapping lies anywhere in this process, so only its own length is unmapped.
+            let host_addr = {
+                let mut windows = self.map_windows.lock().unwrap();
+                match windows.get(&guest_addr) {
+                    Some(&(host_addr, len)) if len == req.len => {
+                        windows.remove(&guest_addr);
+                        host_addr
+                    }
+                    _ => return Err(einval()),
+                }
             };
             debug!(
                 "removemapping: guest_addr={:x} len={:?}",
@@ -3334,6 +3375,65 @@ mod tests {
             })
             .unwrap();
         assert_eq!(types, expected);
+    }
+
+    #[test]
+    fn no_operation_follows_a_symlink_of_the_guest() {
+        let outside = Share::with_file("outside");
+        let share = Share::with_file("inside");
+        let target = CString::new(outside.dir.to_str().unwrap()).unwrap();
+        let file = CString::new(outside.dir.join("outside").to_str().unwrap()).unwrap();
+        let none = Extensions::default;
+        let root = fuse::ROOT_ID;
+        let dir = share
+            .fs
+            .symlink(CTX, &target, root, c"dir", none())
+            .unwrap();
+        let link = share.fs.symlink(CTX, &file, root, c"link", none()).unwrap();
+        let before = fs::metadata(outside.dir.join("outside")).unwrap();
+
+        assert!(share.fs.lookup(CTX, dir.inode, c"outside").is_err());
+        assert!(
+            share
+                .fs
+                .mkdir(CTX, dir.inode, c"new", 0o755, 0, none())
+                .is_err()
+        );
+        assert!(share.fs.opendir(CTX, dir.inode, 0).is_err());
+        for flags in [libc::O_RDONLY, libc::O_RDWR] {
+            assert!(share.fs.open(CTX, link.inode, false, flags as u32).is_err());
+        }
+        let mut attr = link.attr;
+        attr.st_mode = 0o777;
+        attr.st_size = 0;
+        let _ = share
+            .fs
+            .setattr(CTX, link.inode, attr, None, SetattrValid::MODE);
+        assert!(
+            share
+                .fs
+                .setattr(CTX, link.inode, attr, None, SetattrValid::SIZE)
+                .is_err()
+        );
+        let _ = share.fs.setxattr(CTX, link.inode, c"user.test", b"x", 0);
+        if share.fs.link(CTX, link.inode, root, c"hard").is_ok() {
+            let hard = fs::symlink_metadata(share.dir.join("hard")).unwrap();
+            assert!(hard.file_type().is_symlink());
+        }
+
+        let after = fs::metadata(outside.dir.join("outside")).unwrap();
+        assert_eq!(after.permissions(), before.permissions());
+        assert_eq!(after.len(), before.len());
+        assert!(!outside.dir.join("new").exists());
+        let names = get_names(&file);
+        assert!(!names.contains("user.test"), "{names}");
+        assert_eq!(share.fs.readlink(CTX, link.inode).unwrap(), file.to_bytes());
+    }
+
+    fn get_names(path: &CStr) -> String {
+        let mut names = [0u8; 512];
+        let len = unsafe { libc::listxattr(path.as_ptr(), names.as_mut_ptr().cast(), 512, 0) };
+        String::from_utf8_lossy(&names[..len.max(0) as usize]).into_owned()
     }
 
     #[test]
