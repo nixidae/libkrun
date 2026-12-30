@@ -26,7 +26,7 @@ use std::time::Duration;
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
 
-use super::allowlist::{Allowlist, Unchanging};
+use super::allowlist::{self, Allowlist, Unchanging};
 use super::filesystem::{
     Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, ListxattrReply,
     OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
@@ -44,6 +44,7 @@ type Handle = u64;
 pub struct PassthroughFsFiltered {
     inner: PassthroughFs,
     allowlist: Option<Arc<Allowlist>>,
+    negative_timeout: Duration,
 }
 
 impl PassthroughFsFiltered {
@@ -51,10 +52,12 @@ impl PassthroughFsFiltered {
         cfg: passthrough::Config,
         inode_alloc: Arc<InodeAllocator>,
         allowlist: Option<Arc<Allowlist>>,
+        negative_timeout: Duration,
     ) -> io::Result<Self> {
         Ok(Self {
             inner: PassthroughFs::new(cfg, inode_alloc)?,
             allowlist,
+            negative_timeout,
         })
     }
 
@@ -81,11 +84,13 @@ impl FileSystem for PassthroughFsFiltered {
     }
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
-        let lookup = || self.inner.lookup(ctx, parent, name);
-        match &self.allowlist {
-            Some(allowlist) => allowlist.lookup(parent, name.to_bytes(), lookup),
-            None => lookup(),
-        }
+        allowlist::lookup(
+            self.allowlist.as_deref(),
+            self.negative_timeout,
+            parent,
+            name.to_bytes(),
+            || self.inner.lookup(ctx, parent, name),
+        )
     }
 
     fn forget(&self, ctx: Context, inode: Inode, count: u64) {
@@ -532,9 +537,13 @@ mod tests {
             ..Default::default()
         };
         let list = Allowlist::from_file(root, &root.join("paths")).unwrap();
-        let share =
-            PassthroughFsFiltered::new(cfg, Arc::new(InodeAllocator::new()), Some(Arc::new(list)))
-                .unwrap();
+        let share = PassthroughFsFiltered::new(
+            cfg,
+            Arc::new(InodeAllocator::new()),
+            Some(Arc::new(list)),
+            Duration::ZERO,
+        )
+        .unwrap();
         share.init(FsOptions::empty()).unwrap();
         let way = share.lookup(CTX, fuse::ROOT_ID, c"way").unwrap().inode;
         let open = share.lookup(CTX, way, c"open").unwrap().inode;

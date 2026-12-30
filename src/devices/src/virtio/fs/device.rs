@@ -141,6 +141,7 @@ pub struct Fs {
     passthrough_cfg: Option<passthrough::Config>,
     read_only: bool,
     allowlist: Option<Arc<Allowlist>>,
+    negative_timeout: Duration,
     virtual_entries: Vec<VirtualDirEntry<'static>>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
@@ -185,6 +186,7 @@ impl Fs {
             passthrough_cfg: fs_cfg,
             read_only,
             allowlist: None,
+            negative_timeout: Duration::ZERO,
             virtual_entries,
             worker_thread: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
@@ -317,6 +319,16 @@ impl Fs {
         Ok(true)
     }
 
+    /// Caches a missing or hidden name in the guest for `timeout` (`allowlist::lookup`). False for
+    /// a device with no host directory.
+    pub fn set_negative_timeout(&mut self, timeout: Duration) -> bool {
+        if self.passthrough_cfg.is_none() {
+            return false;
+        }
+        self.negative_timeout = timeout;
+        true
+    }
+
     pub fn set_export_table(&mut self, export_table: ExportTable) -> Option<u64> {
         static FS_UNIQUE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -442,7 +454,8 @@ impl VirtioDevice for Fs {
                         error!("virtio_fs: failed to create passthrough fs: {e}");
                         ActivateError::BadActivate
                     })?
-                    .with_allowlist(self.allowlist.clone());
+                    .with_allowlist(self.allowlist.clone())
+                    .with_negative_timeout(self.negative_timeout);
                 FsServer::ReadOnly(
                     Server::new(AugmentFs::new(
                         inner,
@@ -458,6 +471,7 @@ impl VirtioDevice for Fs {
                     cfg.clone(),
                     inode_alloc.clone(),
                     self.allowlist.clone(),
+                    self.negative_timeout,
                 )
                 .map_err(|e| {
                     error!("virtio_fs: failed to create passthrough fs: {e}");

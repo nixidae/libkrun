@@ -21,7 +21,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{RwLock, RwLockReadGuard};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use super::filesystem::{Context, DirEntry, Entry, FileSystem};
 use super::fuse::ROOT_ID;
@@ -224,7 +224,7 @@ impl Allowlist {
     /// The verdict, the lookup and the record of a partial directory happen under one lock. The
     /// inode numbers are predictable and the requests of several queues run at once, so a guest
     /// could otherwise use a partial directory's inode before it is known as one.
-    pub fn lookup(
+    fn lookup(
         &self,
         parent: Inode,
         name: &[u8],
@@ -377,6 +377,36 @@ impl Allowlist {
     }
 }
 
+/// A share's `lookup` of `name` in `parent` through its `allowlist`, with `inner` the
+/// passthrough's own.
+///
+/// With a `negative` timeout above zero, a name that does not exist and a name the allowlist
+/// hides are negative entries the guest caches that long. virtio-fs has no notification queue,
+/// so the host cannot drop a cached entry: a path appended to the allowlist shows only once its
+/// negative entry expires. With zero, both are `ENOENT`, as a share without the timeout answers.
+pub fn lookup(
+    allowlist: Option<&Allowlist>,
+    negative: Duration,
+    parent: Inode,
+    name: &[u8],
+    inner: impl FnOnce() -> io::Result<Entry>,
+) -> io::Result<Entry> {
+    let result = match allowlist {
+        Some(allowlist) => allowlist.lookup(parent, name, inner),
+        None => inner(),
+    };
+    match result {
+        Err(e)
+            if !negative.is_zero()
+                && (e.raw_os_error() == Some(libc::ENOENT)
+                    || e.raw_os_error() == linux_errno::enoent().raw_os_error()) =>
+        {
+            Ok(Entry::negative(negative))
+        }
+        result => result,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,6 +520,51 @@ mod tests {
         list.reset();
         assert!(!list.is_partial(7));
         assert!(list.is_partial(ROOT_ID));
+    }
+
+    fn absent() -> io::Result<Entry> {
+        Err(io::Error::from_raw_os_error(libc::ENOENT))
+    }
+
+    const NEGATIVE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_missing_name_is_a_cached_negative_entry_only_with_a_timeout() {
+        let err = lookup(None, Duration::ZERO, ROOT_ID, b"x", absent)
+            .err()
+            .expect("an error");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+        let entry = lookup(None, NEGATIVE, ROOT_ID, b"x", absent).unwrap();
+        assert_eq!((entry.inode, entry.entry_timeout), (0, NEGATIVE));
+    }
+
+    #[test]
+    fn a_hidden_name_is_negative_and_never_reaches_the_share() {
+        let list = store();
+        let entry = lookup(Some(&list), NEGATIVE, ROOT_ID, b"var", || {
+            panic!("a hidden name must not be looked up")
+        })
+        .unwrap();
+        assert_eq!((entry.inode, entry.entry_timeout), (0, NEGATIVE));
+    }
+
+    #[test]
+    fn a_found_partial_directory_is_still_recorded() {
+        let list = store();
+        let entry = lookup(Some(&list), NEGATIVE, ROOT_ID, b"store", || found(7)).unwrap();
+        assert_eq!(entry.inode, 7);
+        assert!(list.is_partial(7));
+        assert_eq!(list.visibility(7, b"ccc-other"), Visibility::Hidden);
+    }
+
+    #[test]
+    fn another_error_is_not_turned_into_a_negative_entry() {
+        let err = lookup(None, NEGATIVE, ROOT_ID, b"x", || {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        })
+        .err()
+        .expect("an error");
+        assert_eq!(err.raw_os_error(), Some(libc::EACCES));
     }
 
     #[cfg(unix)]

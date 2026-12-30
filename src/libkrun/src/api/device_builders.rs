@@ -886,6 +886,32 @@ impl<'vmm> FsDevice<'vmm> {
             )),
         }
     }
+
+    /// Let the guest cache a lookup that finds nothing for `millis` milliseconds: a name missing
+    /// from the host directory, or one the allowlist hides. Zero, the default, sends every such
+    /// lookup to the host again, which a compiler's include search or a shell's `PATH` search
+    /// repeats many thousands of times. [`set_cache_timeouts`](Self::set_cache_timeouts) is for
+    /// the names a lookup finds.
+    ///
+    /// virtio-fs has no queue for the host to drop a guest's cached entry, so a name that appears
+    /// later, in the directory or appended to the allowlist, stays missing in the guest until its
+    /// entry expires. Use it where names do not appear while the guest runs.
+    ///
+    /// A NullFs device returns `ConfigurationError::InvalidArg`.
+    pub fn set_negative_timeout_ms(&mut self, millis: u64) -> Result<(), ConfigurationError> {
+        if !self
+            .inner
+            .lock()
+            .unwrap()
+            .set_negative_timeout(std::time::Duration::from_millis(millis))
+        {
+            return Err(ConfigurationError::invalid_arg(
+                "millis",
+                "a NullFs device has no lookups to cache",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
