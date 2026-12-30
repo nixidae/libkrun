@@ -13,11 +13,13 @@ use crossbeam_channel::Sender;
 use std::ffi::CStr;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
 
+use super::CachePolicy;
 use super::allowlist::{self, Allowlist};
 use super::filesystem::{
     Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, ListxattrReply,
@@ -58,14 +60,24 @@ pub struct PassthroughFsRo {
     inner: PassthroughFs,
     allowlist: Option<Arc<Allowlist>>,
     negative_timeout: Duration,
+    /// CachePolicy::Always: nothing in the share changes while the guest runs. The guest then
+    /// caches symlink targets, opens a file with no message, and never flushes: each of those
+    /// is otherwise a round trip per open, measured at 48k OPEN and RELEASE, 41k FLUSH and 22k
+    /// READLINK over one compile in a guest.
+    unchanging: bool,
+    /// The kernel took ZERO_MESSAGE_OPEN, so `open` answers ENOSYS and no file handle exists.
+    no_open: AtomicBool,
 }
 
 impl PassthroughFsRo {
     pub fn new(cfg: passthrough::Config, inode_alloc: Arc<InodeAllocator>) -> io::Result<Self> {
+        let unchanging = cfg.cache_policy == CachePolicy::Always;
         Ok(Self {
             inner: PassthroughFs::new(cfg, inode_alloc)?,
             allowlist: None,
             negative_timeout: Duration::ZERO,
+            unchanging,
+            no_open: AtomicBool::new(false),
         })
     }
 
@@ -89,9 +101,16 @@ impl FileSystem for PassthroughFsRo {
     // --- Delegated read-only operations ---
 
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
-        let opts = self.inner.init(capable)?;
         // Strip WRITEBACK_CACHE to prevent the guest kernel from buffering writes.
-        Ok(opts & !FsOptions::WRITEBACK_CACHE)
+        let mut opts = self.inner.init(capable)? & !FsOptions::WRITEBACK_CACHE;
+        if self.unchanging {
+            opts |= capable & (FsOptions::CACHE_SYMLINKS | FsOptions::ZERO_MESSAGE_OPEN);
+        }
+        self.no_open.store(
+            opts.contains(FsOptions::ZERO_MESSAGE_OPEN),
+            Ordering::Relaxed,
+        );
+        Ok(opts)
     }
 
     fn destroy(&self) {
@@ -137,6 +156,11 @@ impl FileSystem for PassthroughFsRo {
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
         let ro_flags = read_only_open_flags(flags)?;
+        // The kernel reads ENOSYS as success and stops sending `open` and `release`; the
+        // passthrough then reads by inode, and a DAX mapping never needed a handle.
+        if self.no_open.load(Ordering::Relaxed) {
+            return Err(linux_errno::enosys());
+        }
         self.inner.open(ctx, inode, kill_priv, ro_flags)
     }
 
@@ -156,10 +180,18 @@ impl FileSystem for PassthroughFsRo {
     }
 
     fn flush(&self, ctx: Context, inode: Inode, handle: Handle, lock_owner: u64) -> io::Result<()> {
+        // Nothing to flush on a read-only share. ENOSYS stops the kernel sending any (`no_flush`).
+        if self.unchanging {
+            return Err(linux_errno::enosys());
+        }
         self.inner.flush(ctx, inode, handle, lock_owner)
     }
 
     fn fsync(&self, ctx: Context, inode: Inode, datasync: bool, handle: Handle) -> io::Result<()> {
+        // The kernel reads ENOSYS as success here too.
+        if self.no_open.load(Ordering::Relaxed) {
+            return Err(linux_errno::enosys());
+        }
         self.inner.fsync(ctx, inode, datasync, handle)
     }
 
@@ -297,6 +329,10 @@ impl FileSystem for PassthroughFsRo {
         offset: u64,
         whence: u32,
     ) -> io::Result<u64> {
+        // Without a handle, ENOSYS has the kernel take the whole file as data, by its size.
+        if self.no_open.load(Ordering::Relaxed) {
+            return Err(linux_errno::enosys());
+        }
         self.inner.lseek(ctx, inode, handle, offset, whence)
     }
 
@@ -523,6 +559,69 @@ mod tests {
     use super::super::windows::fs_utils;
     use super::linux_errno;
     use super::read_only_open_flags;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_unchanging_share_serves_files_without_an_open() {
+        use super::*;
+        use std::fs::{self, File};
+        use utils::tempdir::TempDir;
+
+        struct Sink(File);
+        impl io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl ZeroCopyWriter for Sink {
+            fn write_from(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
+                let mut buf = vec![0; count];
+                let n = std::os::unix::fs::FileExt::read_at(f, &mut buf, off)?;
+                self.write_all(&buf[..n])?;
+                Ok(n)
+            }
+        }
+        use io::Write;
+
+        let ctx = Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.as_path().join("file"), b"contents").unwrap();
+        for (policy, capable, no_open) in [
+            (CachePolicy::Always, FsOptions::ZERO_MESSAGE_OPEN, true),
+            (CachePolicy::Always, FsOptions::empty(), false),
+            (CachePolicy::Auto, FsOptions::ZERO_MESSAGE_OPEN, false),
+        ] {
+            let cfg = passthrough::Config {
+                root_dir: dir.as_path().to_path_buf(),
+                cache_policy: policy,
+                ..Default::default()
+            };
+            let share = PassthroughFsRo::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+            let opts = share.init(capable).unwrap();
+            assert_eq!(opts.contains(FsOptions::ZERO_MESSAGE_OPEN), no_open);
+            let inode = share.lookup(ctx, fuse::ROOT_ID, c"file").unwrap().inode;
+            let enosys = linux_errno::enosys().raw_os_error();
+            match share.open(ctx, inode, false, libc::O_RDONLY as u32) {
+                Ok(_) => assert!(!no_open),
+                Err(e) => assert!(no_open && e.raw_os_error() == enosys),
+            }
+            let out = dir.as_path().join("out");
+            let sink = Sink(File::create(&out).unwrap());
+            assert_eq!(share.read(ctx, inode, 0, sink, 5, 3, None, 0).unwrap(), 5);
+            assert_eq!(fs::read(&out).unwrap(), b"tents");
+            if no_open {
+                let err = share.lseek(ctx, inode, 0, 0, 3).unwrap_err();
+                assert_eq!(err.raw_os_error(), enosys);
+            }
+        }
+    }
 
     #[test]
     fn read_only_open_flags_allow_append() {
