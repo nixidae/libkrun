@@ -964,6 +964,9 @@ impl<'vmm> AttachDevice<'vmm> for FsDevice<'vmm> {
             #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
             if let Some(region) = ctx.shm_mapping() {
                 fs.set_shm_mapping(Arc::clone(region));
+                // The DAX window's mappings go through the VMM worker on macOS.
+                #[cfg(target_os = "macos")]
+                fs.set_map_sender(ctx.map_sender().expect("macOS requires map_sender"));
             }
         }
 
