@@ -30,6 +30,7 @@ use super::filesystem::{
 use super::fuse;
 use super::inode_alloc::InodeAllocator;
 use super::virtual_entry::{VIRTUAL_BLKSIZE, VirtualDirEntry, VirtualEntry, VirtualEntryContent};
+use super::window_address;
 #[cfg(target_os = "windows")]
 use super::windows::fs_utils;
 use crate::virtio::bindings;
@@ -698,11 +699,8 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
                 let data = vnode.data().ok_or_else(linux_errno::eisdir)?;
                 #[cfg(target_os = "linux")]
                 {
-                    if (moffset + len) > shm_size {
-                        return Err(linux_errno::einval());
-                    }
-
-                    let addr = host_shm_base + moffset;
+                    let addr = window_address(host_shm_base, shm_size, moffset, len)
+                        .ok_or_else(linux_errno::einval)?;
                     let ret = unsafe {
                         libc::mmap(
                             addr as *mut libc::c_void,

@@ -47,6 +47,31 @@ pub use self::defs::uapi::VIRTIO_ID_FS as TYPE_FS;
 pub use self::device::Fs;
 pub use self::filesystem::ExportTable;
 
+/// The address of the `len` bytes at `moffset` in the DAX window of `size` bytes at `base`, or
+/// `None` when they do not lie in it. The guest chooses `moffset` and `len`, so their sum may
+/// overflow.
+fn window_address(base: u64, size: u64, moffset: u64, len: u64) -> Option<u64> {
+    if moffset.checked_add(len)? > size {
+        return None;
+    }
+    base.checked_add(moffset)
+}
+
+/// The mode of a new file: `umask` takes away permission bits only. The guest chooses all 32 bits of
+/// both, and a umask over the file type would turn one type into another.
+#[cfg(unix)]
+fn new_mode(mode: u32, umask: u32) -> u32 {
+    mode & !(umask & 0o777)
+}
+
+/// Whether MKNOD may make this file. The guest's kernel serves its own device nodes, so no guest needs
+/// one of the host's. The character device 0:0 is an overlay file system's whiteout, and no device.
+#[cfg(unix)]
+fn may_mknod(mode: u32, rdev: u32) -> bool {
+    let kind = mode & libc::S_IFMT as u32;
+    kind != libc::S_IFBLK as u32 && (kind != libc::S_IFCHR as u32 || rdev == 0)
+}
+
 /// Guest file-data caching policy for a host-backed virtio-fs filesystem.
 #[cfg_attr(
     feature = "ffi",
@@ -159,3 +184,45 @@ pub enum FsError {
 }
 
 type Result<T> = std::result::Result<T, FsError>;
+
+#[cfg(test)]
+mod window_tests {
+    use super::window_address;
+
+    #[test]
+    fn a_range_outside_the_window_has_no_address() {
+        assert_eq!(window_address(0x1000, 0x4000, 0x1000, 0x3000), Some(0x2000));
+        assert_eq!(window_address(0x1000, 0x4000, 0x1000, 0x3001), None);
+        // The sum wraps to 0, which is below the size.
+        assert_eq!(
+            window_address(0x10000, 0x4000, 0x2000u64.wrapping_neg(), 0x2000),
+            None
+        );
+        assert_eq!(window_address(u64::MAX, 0x4000, 0x1000, 0x1000), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod mknod_tests {
+    use super::{may_mknod, new_mode};
+
+    const REGULAR: u32 = libc::S_IFREG as u32;
+    const LINK: u32 = libc::S_IFLNK as u32;
+    const CHARACTER: u32 = libc::S_IFCHR as u32;
+    const BLOCK: u32 = libc::S_IFBLK as u32;
+
+    #[test]
+    fn a_umask_changes_no_file_type() {
+        assert_eq!(new_mode(REGULAR | 0o666, 0o022), REGULAR | 0o644);
+        assert_eq!(new_mode(LINK | 0o600, 0o100000), LINK | 0o600);
+        assert_eq!(new_mode(0o160600, 0o100000), 0o160600);
+    }
+
+    #[test]
+    fn only_a_whiteout_is_made_of_the_device_types() {
+        assert!(may_mknod(REGULAR, 0));
+        assert!(may_mknod(CHARACTER, 0));
+        assert!(!may_mknod(CHARACTER, 0x103));
+        assert!(!may_mknod(BLOCK, 0));
+    }
+}

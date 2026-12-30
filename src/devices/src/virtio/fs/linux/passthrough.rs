@@ -28,6 +28,7 @@ use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
 pub use super::super::{CachePolicy, PermissionSemantics};
+use super::super::{may_mknod, new_mode, window_address};
 
 const EMPTY_CSTR: &[u8] = b"\0";
 const PROC_CSTR: &[u8] = b"/proc/self/fd\0";
@@ -49,6 +50,7 @@ struct InodeData {
     file: File,
     dev: u64,
     mnt_id: u64,
+    device: bool,
     refcount: AtomicU64,
 }
 
@@ -166,6 +168,16 @@ pub fn drop_effective_cap(cap: Capability) -> io::Result<Option<ScopedCaps>> {
 
 fn ebadf() -> io::Error {
     io::Error::from_raw_os_error(libc::EBADF)
+}
+
+/// A character or block device. The guest's kernel serves its own device nodes, so no guest needs
+/// the host's: opening one would give the guest the host's device.
+fn is_device(st: &libc::stat64) -> bool {
+    matches!(st.st_mode & libc::S_IFMT, libc::S_IFCHR | libc::S_IFBLK)
+}
+
+fn eacces() -> io::Error {
+    io::Error::from_raw_os_error(libc::EACCES)
 }
 
 fn einval() -> io::Error {
@@ -498,8 +510,12 @@ impl PassthroughFs {
         })
     }
 
-    fn insert_inode(&self, alt_key: InodeAltKey, data: InodeData) {
-        let mut inodes = self.inodes.write().unwrap();
+    fn insert_inode(
+        &self,
+        inodes: &mut MultikeyBTreeMap<Inode, InodeAltKey, Arc<InodeData>>,
+        alt_key: InodeAltKey,
+        data: InodeData,
+    ) {
         if let Some(replaced) = inodes.insert(data.inode, alt_key, Arc::new(data))
             && let Some(keys) = &self.open_cache_keys
         {
@@ -515,6 +531,9 @@ impl PassthroughFs {
             .get(&inode)
             .cloned()
             .ok_or_else(ebadf)?;
+        if data.device {
+            return Err(eacces());
+        }
 
         let pathname = CString::new(format!("{}", data.file.as_raw_fd()))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -937,6 +956,7 @@ impl FileSystem for PassthroughFs {
 
         // Not sure why the root inode gets a refcount of 2 but that's what libfuse does.
         self.insert_inode(
+            &mut self.inodes.write().unwrap(),
             InodeAltKey {
                 ino: st.st_ino,
                 dev: st.st_dev,
@@ -947,6 +967,7 @@ impl FileSystem for PassthroughFs {
                 file: f,
                 dev: st.st_dev,
                 mnt_id,
+                device: false,
                 refcount: AtomicU64::new(2),
             },
         );
@@ -1035,34 +1056,34 @@ impl FileSystem for PassthroughFs {
             dev: st.st_dev,
             mnt_id,
         };
-        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
-
-        let inode = if let Some(data) = data {
-            // Matches with the release store in `forget`.
+        // Counted under the lock: `forget` takes it for writing, and drops an inode that nobody
+        // counts.
+        let count = |data: &Arc<InodeData>| {
             data.refcount.fetch_add(1, Ordering::Acquire);
             data.inode
-        } else {
-            // There is a possible race here where 2 threads end up adding the same file
-            // into the inode list.  However, since each of those will get a unique Inode
-            // value and unique file descriptors this shouldn't be that much of a problem.
+        };
+        let known = self.inodes.read().unwrap().get_alt(&altkey).map(count);
+        let inode = known.unwrap_or_else(|| {
+            let mut inodes = self.inodes.write().unwrap();
+            // Another thread may have added it, by this name or by another hard link.
+            if let Some(data) = inodes.get_alt(&altkey) {
+                return count(data);
+            }
             let inode = self.inode_alloc.next();
             self.insert_inode(
-                InodeAltKey {
-                    ino: st.st_ino,
-                    dev: st.st_dev,
-                    mnt_id,
-                },
+                &mut inodes,
+                altkey,
                 InodeData {
                     inode,
                     file: f,
                     dev: st.st_dev,
                     mnt_id,
+                    device: is_device(&st),
                     refcount: AtomicU64::new(1),
                 },
             );
-
             inode
-        };
+        });
 
         debug!("lookup: {name:?}, inode: {inode:?}");
 
@@ -1132,7 +1153,8 @@ impl FileSystem for PassthroughFs {
             .ok_or_else(ebadf)?;
 
         // Safe because this doesn't modify any memory and we check the return value.
-        let res = unsafe { libc::mkdirat(data.file.as_raw_fd(), name.as_ptr(), mode & !umask) };
+        let res =
+            unsafe { libc::mkdirat(data.file.as_raw_fd(), name.as_ptr(), new_mode(mode, umask)) };
         if res == 0 {
             self.lookup(ctx, parent, name)
         } else {
@@ -1245,11 +1267,28 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
+        // Without O_EXCL the name may be there already, and the open of a device alone can act on it.
+        // The guest makes no device, so none takes the name's place after this look.
+        let mut st = MaybeUninit::<libc::stat64>::zeroed();
+        // Safe because the kernel writes only `st`, and we check the return value.
+        let found = unsafe {
+            libc::fstatat64(
+                data.file.as_raw_fd(),
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        // Safe because a call that succeeds has filled `st`.
+        if found == 0 && is_device(unsafe { st.assume_init_ref() }) {
+            return Err(eacces());
+        }
+
         let (file, append_only) = open_file(
             data.file.as_raw_fd(),
             name,
             flags as i32 | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            mode & !(umask & 0o777),
+            new_mode(mode, umask),
         )?;
 
         let entry = self.lookup(ctx, parent, name)?;
@@ -1387,18 +1426,21 @@ impl FileSystem for PassthroughFs {
         }
 
         // If we have a handle then use it otherwise get a new fd from the inode.
-        let data = if let Some(handle) = handle {
-            let hd = self
-                .handles
-                .read()
-                .unwrap()
-                .get(&handle)
-                .filter(|hd| hd.inode == inode)
-                .cloned()
-                .ok_or_else(ebadf)?;
-
-            let fd = hd.file.write().unwrap().as_raw_fd();
-            Data::Handle(fd)
+        // `held` keeps the descriptor open until the end: a RELEASE at the same time would
+        // otherwise close it, and its number could name another file.
+        let held = handle
+            .map(|handle| {
+                self.handles
+                    .read()
+                    .unwrap()
+                    .get(&handle)
+                    .filter(|hd| hd.inode == inode)
+                    .cloned()
+                    .ok_or_else(ebadf)
+            })
+            .transpose()?;
+        let data = if let Some(hd) = &held {
+            Data::Handle(hd.file.write().unwrap().as_raw_fd())
         } else {
             let pathname = CString::new(format!("{}", inode_data.file.as_raw_fd()))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -1568,6 +1610,11 @@ impl FileSystem for PassthroughFs {
             unimplemented!("SECURITY_CTX is not supported and should not be used by the guest");
         }
 
+        let mode = new_mode(mode, umask);
+        if !may_mknod(mode, rdev) {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
+
         let (_uid, _gid) = self.set_creds(ctx.uid, ctx.gid)?;
         let data = self
             .inodes
@@ -1582,7 +1629,7 @@ impl FileSystem for PassthroughFs {
             libc::mknodat(
                 data.file.as_raw_fd(),
                 name.as_ptr(),
-                (mode & !umask) as libc::mode_t,
+                mode as libc::mode_t,
                 u64::from(rdev),
             )
         };
@@ -2137,11 +2184,7 @@ impl FileSystem for PassthroughFs {
             libc::PROT_READ
         };
 
-        if (moffset + len) > shm_size {
-            return Err(einval());
-        }
-
-        let addr = host_shm_base + moffset;
+        let addr = window_address(host_shm_base, shm_size, moffset, len).ok_or_else(einval)?;
 
         debug!("setupmapping: ino {inode:?} addr={addr:x} len={len}");
 
@@ -2173,10 +2216,8 @@ impl FileSystem for PassthroughFs {
         shm_size: u64,
     ) -> io::Result<()> {
         for req in requests {
-            let addr = host_shm_base + req.moffset;
-            if (req.moffset + req.len) > shm_size {
-                return Err(einval());
-            }
+            let addr =
+                window_address(host_shm_base, shm_size, req.moffset, req.len).ok_or_else(einval)?;
             debug!("removemapping: addr={:x} len={:?}", addr, req.len);
             let ret = unsafe {
                 libc::mmap(
@@ -2452,6 +2493,130 @@ mod tests {
 
     fn disk_owner(path: &std::path::Path) -> libc::uid_t {
         std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(path).unwrap())
+    }
+
+    #[test]
+    fn the_guest_neither_makes_nor_opens_a_device() {
+        let (fs, root) = served(PermissionSemantics::LinuxSimplified, "device");
+        let ctx = asker(0);
+        let mknod = |name, kind, rdev| {
+            fs.mknod(
+                ctx,
+                fuse::ROOT_ID,
+                name,
+                kind | 0o600,
+                rdev,
+                0,
+                Extensions::default(),
+            )
+        };
+        for (kind, rdev) in [
+            (libc::S_IFBLK, 0),
+            (libc::S_IFBLK, 0x0800),
+            (libc::S_IFCHR, 0x0103),
+        ] {
+            let err = mknod(c"device", kind, rdev).err().unwrap();
+            assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        }
+        assert!(mknod(c"pipe", libc::S_IFIFO, 0).is_ok());
+
+        let dev = PassthroughFs::new(
+            Config {
+                root_dir: "/dev".into(),
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        dev.init(FsOptions::empty()).unwrap();
+        let null = dev.lookup(ctx, fuse::ROOT_ID, c"null").unwrap().inode;
+        let read = libc::O_RDONLY as u32;
+        let opened = [
+            dev.open(ctx, null, false, read).err(),
+            dev.create(
+                ctx,
+                fuse::ROOT_ID,
+                c"null",
+                0o600,
+                false,
+                read,
+                0,
+                Extensions::default(),
+            )
+            .err(),
+        ];
+        for err in opened {
+            assert_eq!(err.unwrap().raw_os_error(), Some(libc::EACCES));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_mapping_outside_the_window_is_refused() {
+        let (fs, root) = served(PermissionSemantics::LinuxSimplified, "window");
+        std::fs::write(root.join("file"), vec![b'A'; 8192]).unwrap();
+        let file = fs.lookup(asker(0), fuse::ROOT_ID, c"file").unwrap().inode;
+        // The window is the upper half of a mapping whose lower half stands for the VMM's memory.
+        let half = 4 * 4096;
+        let host = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * half,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(host, libc::MAP_FAILED);
+        let base = host as u64 + half as u64;
+        let below = 8192u64.wrapping_neg();
+        let map =
+            |moffset| fs.setupmapping(asker(0), file, 0, 0, 8192, 0, moffset, base, half as u64);
+        let unmap = |moffset| {
+            let request = fuse::RemovemappingOne { moffset, len: 8192 };
+            fs.removemapping(asker(0), vec![request], base, half as u64)
+        };
+        for result in [
+            map(below),
+            unmap(below),
+            map(half as u64),
+            unmap(half as u64),
+        ] {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        }
+        assert_eq!(unsafe { *(host as *const u8).add(half - 8192) }, 0);
+        assert!(map(0).is_ok());
+        assert_eq!(unsafe { *(base as *const u8) }, b'A');
+        assert!(unmap(0).is_ok());
+        unsafe { libc::munmap(host, 2 * half) };
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lookups_at_once_of_one_file_agree_on_its_inode() {
+        let (fs, root) = served(PermissionSemantics::LinuxSimplified, "links");
+        for i in 0..300 {
+            let names = [format!("a{i}"), format!("b{i}")];
+            std::fs::write(root.join(&names[0]), b"x").unwrap();
+            std::fs::hard_link(root.join(&names[0]), root.join(&names[1])).unwrap();
+            let start = std::sync::Barrier::new(2);
+            let inodes = std::thread::scope(|scope| {
+                names
+                    .map(|name| {
+                        let (fs, start) = (&fs, &start);
+                        scope.spawn(move || {
+                            let name = CString::new(name).unwrap();
+                            start.wait();
+                            fs.lookup(asker(0), fuse::ROOT_ID, &name).unwrap().inode
+                        })
+                    })
+                    .map(|thread| thread.join().unwrap())
+            });
+            assert_eq!(inodes[0], inodes[1]);
+            assert!(fs.getattr(asker(0), inodes[0], None).is_ok());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

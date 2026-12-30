@@ -65,6 +65,7 @@ use super::super::super::linux_errno::{linux_errno_raw, linux_error};
 use super::super::filesystem::*;
 use super::super::fuse;
 use super::super::multikey::MultikeyBTreeMap;
+use super::super::window_address;
 use super::fs_utils::{ebadf, einval, enosys, win_err_to_linux};
 
 // Every Linux xattr except `security.capability`, packed as `[name_len: u8]
@@ -3590,9 +3591,7 @@ impl FileSystem for PassthroughFs {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
 
-        if (moffset + len) > shm_size {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
-        }
+        let addr = window_address(host_shm_base, shm_size, moffset, len).ok_or_else(einval)?;
 
         let is_write = (flags & fuse::SetupmappingFlags::WRITE.bits()) != 0;
         let page_flags = if is_write {
@@ -3606,7 +3605,6 @@ impl FileSystem for PassthroughFs {
             FILE_MAP_READ
         };
 
-        let addr = host_shm_base + moffset;
         debug!("setupmapping: ino {inode:?} addr={addr:x} len={len}");
 
         let file = self
@@ -3655,10 +3653,8 @@ impl FileSystem for PassthroughFs {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
 
         for req in requests {
-            let addr = host_shm_base + req.moffset;
-            if (req.moffset + req.len) > shm_size {
-                return Err(einval());
-            }
+            let addr =
+                window_address(host_shm_base, shm_size, req.moffset, req.len).ok_or_else(einval)?;
             debug!("removemapping: addr={addr:x} len={}", req.len);
 
             // Unmap the file view from the guest's DAX window
