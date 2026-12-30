@@ -203,7 +203,8 @@ pub fn arch_memory_regions(
         page_size,
         initrd_addr: ram_last_addr
             .min(MMIO_MEM_START)
-            .saturating_sub(initrd_size),
+            .saturating_sub(initrd_size)
+            & !(page_size as u64 - 1),
         firmware_addr,
     };
     (info, regions)
@@ -632,6 +633,13 @@ mod tests {
 
         assert_initrd_in_low_ram(3330usize << 20, INITRD_SIZE);
         assert_initrd_in_low_ram(4096usize << 20, INITRD_SIZE);
+    }
+
+    #[cfg(not(feature = "tee"))]
+    #[test]
+    fn initrd_starts_at_a_page() {
+        let (info, _) = arch_memory_regions(128 << 20, None, 0, 5001, None);
+        assert_eq!(info.initrd_addr, (128 << 20) - 2 * 4096);
     }
 
     #[cfg(not(feature = "tee"))]
