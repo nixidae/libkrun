@@ -231,9 +231,6 @@ impl Fs {
     }
 
     pub fn set_permission_semantics(&mut self, semantics: PermissionSemantics) -> bool {
-        if cfg!(target_os = "linux") && matches!(semantics, PermissionSemantics::LinuxSimplified) {
-            return false;
-        }
         if cfg!(not(any(target_os = "macos", target_os = "linux")))
             && matches!(semantics, PermissionSemantics::LinuxSimplifiedFixedOwner)
         {
@@ -595,7 +592,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
     fn permission_changes_update_ownership_caching_and_idmap_support() {
         let mut fs = filesystem(Some("/".into()));
         for semantics in [
@@ -640,15 +636,10 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn fixed_owner_is_rejected_in_other_semantics() {
         let mut fs = filesystem(Some("/".into()));
-        let other_semantics: &[PermissionSemantics] = if cfg!(target_os = "linux") {
-            &[PermissionSemantics::LinuxComplete]
-        } else {
-            &[
-                PermissionSemantics::LinuxComplete,
-                PermissionSemantics::LinuxSimplified,
-            ]
-        };
-        for &semantics in other_semantics {
+        for semantics in [
+            PermissionSemantics::LinuxComplete,
+            PermissionSemantics::LinuxSimplified,
+        ] {
             assert!(fs.set_permission_semantics(semantics));
             assert!(!fs.set_fixed_owner(1234, 5678));
             assert!(!fs.lacks_fixed_owner());
@@ -711,7 +702,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
     fn permission_changes_preserve_cache_policy() {
         let mut fs = filesystem(Some("/".into()));
         assert!(fs.set_cache_policy(CachePolicy::Always));
@@ -747,7 +737,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
     fn simplified_semantics_keep_attributes_uncached() {
         let mut fs = filesystem(Some("/".into()));
         assert!(fs.set_permission_semantics(PermissionSemantics::LinuxSimplified));
@@ -796,7 +785,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
     fn constructors_apply_the_selected_permission_semantics() {
         let fs = Fs::new(
             "shared".to_owned(),
@@ -814,39 +802,5 @@ mod tests {
         assert_eq!(cfg.attr_timeout, Duration::ZERO);
         assert!(!cfg.xattr);
         assert!(!fs.allow_idmap);
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn unsupported_permission_changes_preserve_configuration() {
-        let mut fs = filesystem(Some("/".into()));
-        let attr_timeout = Duration::from_millis(123);
-        fs.passthrough_cfg.as_mut().unwrap().attr_timeout = attr_timeout;
-
-        assert!(!fs.set_permission_semantics(PermissionSemantics::LinuxSimplified));
-
-        let cfg = fs.passthrough_cfg.as_ref().unwrap();
-        assert!(matches!(cfg.semantics, PermissionSemantics::LinuxComplete));
-        assert_eq!(cfg.attr_timeout, attr_timeout);
-        assert!(cfg.xattr);
-        assert!(fs.allow_idmap);
-        assert!(fs.set_permission_semantics(PermissionSemantics::LinuxComplete));
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn constructors_reject_unsupported_permission_semantics() {
-        let result = Fs::new(
-            "shared".to_owned(),
-            PermissionSemantics::LinuxSimplified,
-            Some("/".into()),
-            false,
-            Vec::new(),
-        );
-
-        assert!(matches!(
-            result,
-            Err(FsError::UnsupportedPermissionSemantics)
-        ));
     }
 }

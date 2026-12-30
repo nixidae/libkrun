@@ -355,11 +355,18 @@ pub struct Config {
 }
 
 impl Config {
-    fn reported_owner(&self) -> Option<(u32, u32)> {
+    /// The owner every file has for the process that asks, or `None` for its owner on the host.
+    fn reported_owner(&self, ctx: &Context) -> Option<(u32, u32)> {
         match self.semantics {
             PermissionSemantics::LinuxSimplifiedFixedOwner => self.fixed_owner,
-            _ => None,
+            PermissionSemantics::LinuxSimplified => Some((ctx.uid, ctx.gid)),
+            PermissionSemantics::LinuxComplete => None,
         }
+    }
+
+    /// Whether files on the host are the server's own, and the guest cannot give them away.
+    fn server_owns_files(&self) -> bool {
+        self.semantics != PermissionSemantics::LinuxComplete
     }
 }
 
@@ -778,7 +785,7 @@ impl PassthroughFs {
         Err(ebadf())
     }
 
-    fn do_getattr(&self, inode: Inode) -> io::Result<(libc::stat64, Duration)> {
+    fn do_getattr(&self, ctx: &Context, inode: Inode) -> io::Result<(libc::stat64, Duration)> {
         let data = self
             .inodes
             .read()
@@ -787,7 +794,7 @@ impl PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        let st = self.report_owner(stat(&data.file)?);
+        let st = self.report_owner(ctx, stat(&data.file)?);
 
         Ok((st, self.cfg.attr_timeout))
     }
@@ -810,8 +817,8 @@ impl PassthroughFs {
         }
     }
 
-    fn report_owner(&self, mut st: libc::stat64) -> libc::stat64 {
-        if let Some((uid, gid)) = self.cfg.reported_owner() {
+    fn report_owner(&self, ctx: &Context, mut st: libc::stat64) -> libc::stat64 {
+        if let Some((uid, gid)) = self.cfg.reported_owner(ctx) {
             st.st_uid = uid;
             st.st_gid = gid;
         }
@@ -823,8 +830,8 @@ impl PassthroughFs {
         uid: libc::uid_t,
         gid: libc::gid_t,
     ) -> io::Result<(Option<ScopedUid>, Option<ScopedGid>)> {
-        // With a fixed owner, every file is created as the user running libkrun.
-        if self.cfg.reported_owner().is_some() {
+        // Under the simplified semantics, every file is created as the user running libkrun.
+        if self.cfg.server_owns_files() {
             return Ok((None, None));
         }
 
@@ -988,7 +995,7 @@ impl FileSystem for PassthroughFs {
         }
     }
 
-    fn lookup(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+    fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
         let p = self
             .inodes
             .read()
@@ -1062,7 +1069,7 @@ impl FileSystem for PassthroughFs {
         Ok(Entry {
             inode,
             generation: 0,
-            attr: self.report_owner(st),
+            attr: self.report_owner(&ctx, st),
             attr_flags,
             attr_timeout: self.cfg.attr_timeout,
             entry_timeout: self.cfg.entry_timeout,
@@ -1351,16 +1358,16 @@ impl FileSystem for PassthroughFs {
 
     fn getattr(
         &self,
-        _ctx: Context,
+        ctx: Context,
         inode: Inode,
         _handle: Option<Handle>,
     ) -> io::Result<(libc::stat64, Duration)> {
-        self.do_getattr(inode)
+        self.do_getattr(&ctx, inode)
     }
 
     fn setattr(
         &self,
-        _ctx: Context,
+        ctx: Context,
         inode: Inode,
         attr: libc::stat64,
         handle: Option<Handle>,
@@ -1413,9 +1420,8 @@ impl FileSystem for PassthroughFs {
             }
         }
 
-        // With a fixed owner, an ownership change is accepted and not kept.
-        if valid.intersects(SetattrValid::UID | SetattrValid::GID)
-            && self.cfg.reported_owner().is_none()
+        // Under the simplified semantics, an ownership change is accepted and not kept.
+        if valid.intersects(SetattrValid::UID | SetattrValid::GID) && !self.cfg.server_owns_files()
         {
             let uid = if valid.contains(SetattrValid::UID) {
                 attr.st_uid
@@ -1501,7 +1507,7 @@ impl FileSystem for PassthroughFs {
             }
         }
 
-        self.do_getattr(inode)
+        self.do_getattr(&ctx, inode)
     }
 
     fn rename(
@@ -1773,7 +1779,7 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        let st = self.report_owner(stat(&data.file)?);
+        let st = self.report_owner(&ctx, stat(&data.file)?);
         let mode = mask as i32 & (libc::R_OK | libc::W_OK | libc::X_OK);
 
         if mode == libc::F_OK {
@@ -2420,5 +2426,89 @@ mod tests {
              the server uid (the scoped_cred Drop regressed to restoring euid 0)"
         );
         Ok(())
+    }
+
+    fn served(semantics: PermissionSemantics, tag: &str) -> (PassthroughFs, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("krun-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            root_dir: dir.clone(),
+            semantics,
+            xattr: false,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        (fs, dir)
+    }
+
+    fn asker(uid: libc::uid_t) -> Context {
+        Context {
+            uid,
+            gid: uid,
+            pid: 1,
+        }
+    }
+
+    fn disk_owner(path: &std::path::Path) -> libc::uid_t {
+        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(path).unwrap())
+    }
+
+    #[test]
+    fn simplified_shows_the_asker_as_owner_and_keeps_the_server_on_disk() {
+        let (fs, dir) = served(PermissionSemantics::LinuxSimplified, "simplified");
+        let me = unsafe { libc::geteuid() };
+
+        let made = fs
+            .mkdir(
+                asker(GUEST_UID),
+                fuse::ROOT_ID,
+                c"owned",
+                0o700,
+                0o077,
+                Extensions::default(),
+            )
+            .unwrap();
+        assert_eq!((made.attr.st_uid, made.attr.st_gid), (GUEST_UID, GUEST_UID));
+        assert_eq!(made.attr.st_mode & 0o7777, 0o700);
+        assert_eq!(disk_owner(&dir.join("owned")), me);
+
+        let (seen, _) = fs.getattr(asker(4321), made.inode, None).unwrap();
+        assert_eq!((seen.st_uid, seen.st_gid), (4321, 4321));
+
+        let mut wanted = seen;
+        wanted.st_uid = 7;
+        wanted.st_gid = 7;
+        let (after, _) = fs
+            .setattr(
+                asker(GUEST_UID),
+                made.inode,
+                wanted,
+                None,
+                SetattrValid::UID | SetattrValid::GID,
+            )
+            .unwrap();
+        assert_eq!(after.st_uid, GUEST_UID);
+        assert_eq!(disk_owner(&dir.join("owned")), me);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The control: under `LinuxComplete` the same request is not the server's on disk.
+    #[test]
+    fn complete_does_not_create_as_the_server() {
+        let (fs, dir) = served(PermissionSemantics::LinuxComplete, "complete");
+        match fs.mkdir(
+            asker(GUEST_UID),
+            fuse::ROOT_ID,
+            c"owned",
+            0o700,
+            0o077,
+            Extensions::default(),
+        ) {
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EPERM)),
+            Ok(_) => assert_eq!(disk_owner(&dir.join("owned")), GUEST_UID),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
