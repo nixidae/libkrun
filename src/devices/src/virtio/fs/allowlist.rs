@@ -1,4 +1,4 @@
-// Which paths of a read-only share the guest may see.
+// Which paths of a share the guest may see.
 //
 // An allowlist names paths relative to the share's root. A directory above
 // an allowed path ("partial") shows only the names that lead to one; an
@@ -119,6 +119,9 @@ pub struct Allowlist {
     file: Option<PathBuf>,
     state: RwLock<State>,
 }
+
+/// Proof that no partial directory is recorded meanwhile.
+pub struct Unchanging<'a>(#[allow(dead_code)] RwLockReadGuard<'a, State>);
 
 fn invalid(path: &Path, why: &str) -> io::Error {
     io::Error::new(
@@ -321,6 +324,16 @@ impl Allowlist {
         self.readdir(inner, ctx, inode, handle, size, offset, |entry| {
             add_entry(entry, Entry::without_attributes())
         })
+    }
+
+    /// Allows a change to `inodes` while the result lives: EACCES when one of them is a partial
+    /// directory.
+    pub fn change(&self, inodes: &[Inode]) -> io::Result<Unchanging<'_>> {
+        let state = self.state.read().unwrap();
+        if inodes.iter().any(|&inode| state.is_partial(inode)) {
+            return Err(linux_errno::eacces());
+        }
+        Ok(Unchanging(state))
     }
 
     /// The state to list directory `inode` with, read again first if the file changed.

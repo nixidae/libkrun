@@ -17,14 +17,14 @@ use vm_memory::GuestMemoryMmap;
 use super::super::{FsError, Queue};
 use super::augment_fs::AugmentFs;
 use super::descriptor_utils::{Reader, Writer};
+use super::filtered::PassthroughFsFiltered;
 use super::null_fs::NullFs;
-use super::passthrough::PassthroughFs;
 use super::read_only::PassthroughFsRo;
 use super::server::Server;
 use crate::virtio::{DeviceShm, InterruptTransport, VirtioShmRegion};
 
 pub(super) enum FsServer {
-    ReadWrite(Server<AugmentFs<PassthroughFs>>),
+    ReadWrite(Server<AugmentFs<PassthroughFsFiltered>>),
     ReadOnly(Server<AugmentFs<PassthroughFsRo>>),
     Null(Server<AugmentFs<NullFs>>),
 }

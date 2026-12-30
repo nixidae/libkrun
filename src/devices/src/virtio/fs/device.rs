@@ -23,9 +23,10 @@ use super::ExportTable;
 use super::allowlist::Allowlist;
 use super::augment_fs::AugmentFs;
 use super::descriptor_utils::{Reader, Writer};
+use super::filtered::PassthroughFsFiltered;
 use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
-use super::passthrough::{self, PassthroughFs};
+use super::passthrough;
 use super::read_only::PassthroughFsRo;
 use super::server::Server;
 use super::virtual_entry::VirtualDirEntry;
@@ -305,16 +306,13 @@ impl Fs {
         true
     }
 
-    /// Shows the guest only the paths `file` lists of this read-only share,
-    /// and reads `file` again when it changes: see `allowlist`. False for a
-    /// writable share and for one with no host directory.
+    /// Shows the guest only the paths `file` lists of this share, and reads
+    /// `file` again when it changes: see `allowlist`. False for a share with
+    /// no host directory.
     pub fn set_allowlist_file(&mut self, file: &Path) -> std::io::Result<bool> {
         let Some(cfg) = self.passthrough_cfg.as_ref() else {
             return Ok(false);
         };
-        if !self.read_only {
-            return Ok(false);
-        }
         self.allowlist = Some(Arc::new(Allowlist::from_file(&cfg.root_dir, file)?));
         Ok(true)
     }
@@ -456,7 +454,12 @@ impl VirtioDevice for Fs {
                 )
             }
             Some(cfg) => {
-                let inner = PassthroughFs::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
+                let inner = PassthroughFsFiltered::new(
+                    cfg.clone(),
+                    inode_alloc.clone(),
+                    self.allowlist.clone(),
+                )
+                .map_err(|e| {
                     error!("virtio_fs: failed to create passthrough fs: {e}");
                     ActivateError::BadActivate
                 })?;

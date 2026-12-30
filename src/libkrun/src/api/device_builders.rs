@@ -853,7 +853,7 @@ impl<'vmm> FsDevice<'vmm> {
     }
 
     /// Show the guest only the paths listed in `path`, one per line, of this
-    /// read-only share.
+    /// share.
     ///
     /// A listed path is absolute and below the share's root, or relative to
     /// it. A directory above a listed path shows only the names that lead to
@@ -866,14 +866,19 @@ impl<'vmm> FsDevice<'vmm> {
     /// appending them. The guest's kernel may keep a negative dentry for a
     /// name it looked up before; dropping the guest's caches clears it.
     ///
-    /// A writable share, a NullFs device or a file that cannot be read returns
+    /// On a writable share the guest may also not add, remove or rename a
+    /// name in a directory above a listed path, nor change its attributes
+    /// (EACCES); below a listed path it writes as the host's permissions
+    /// allow. A file's parent can be shared this way with the file alone.
+    ///
+    /// A NullFs device or a file that cannot be read returns
     /// `ConfigurationError::InvalidArg`.
     pub fn set_allowlist_file(&mut self, path: &Path) -> Result<(), ConfigurationError> {
         match self.inner.lock().unwrap().set_allowlist_file(path) {
             Ok(true) => Ok(()),
             Ok(false) => Err(ConfigurationError::invalid_arg(
                 "path",
-                "only a read-only share of a host directory takes an allowlist",
+                "a NullFs device has no host directory to filter",
             )),
             Err(e) => Err(ConfigurationError::invalid_arg(
                 "path",
