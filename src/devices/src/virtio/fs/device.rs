@@ -445,12 +445,15 @@ impl VirtioDevice for Fs {
                         ActivateError::BadActivate
                     })?
                     .with_allowlist(self.allowlist.clone());
-                FsServer::ReadOnly(Server::new(AugmentFs::new(
-                    inner,
-                    &inode_alloc,
-                    virtual_entries,
-                    self.exit_code.clone(),
-                )))
+                FsServer::ReadOnly(
+                    Server::new(AugmentFs::new(
+                        inner,
+                        &inode_alloc,
+                        virtual_entries,
+                        self.exit_code.clone(),
+                    ))
+                    .with_inode_dax(self.shm_region.is_some()),
+                )
             }
             Some(cfg) => {
                 let inner = PassthroughFs::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
