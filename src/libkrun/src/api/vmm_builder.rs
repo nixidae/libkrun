@@ -56,6 +56,7 @@ pub struct VmmBuilder<'vmm> {
     serial_consoles: Vec<SerialConsoleConfig>,
     kernel_console: Option<String>,
     nested_virt: bool,
+    tso: bool,
     reset_exit_code: Option<u8>,
     invariant_tsc: bool,
     split_irqchip: bool,
@@ -164,6 +165,20 @@ impl<'vmm> VmmBuilder<'vmm> {
     pub fn nested_virt(&mut self, enabled: bool) -> &mut Self {
         self.nested_virt = enabled;
         self
+    }
+
+    /// Run the vCPUs in the TSO memory model, which translated x86 code such as Rosetta's
+    /// expects. Only Hypervisor.framework on Apple silicon offers it, from macOS 15.
+    #[cfg_attr(feature = "ffi", ffier(returns_self))]
+    pub fn tso(&mut self, enabled: bool) -> Result<&mut Self, ConfigurationError> {
+        if enabled && !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Err(ConfigurationError::invalid_arg(
+                "enabled",
+                "the TSO memory model is only available on Apple silicon",
+            ));
+        }
+        self.tso = enabled;
+        Ok(self)
     }
 
     /// Exit the process with `code` when the guest resets instead of
@@ -679,6 +694,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
     vm_resources.kernel_cmdline.prolog = Some(payload.cmdline);
 
     vm_resources.nested_enabled = builder_cfg.nested_virt;
+    vm_resources.tso_enabled = builder_cfg.tso;
     vm_resources.reset_exit_code = builder_cfg.reset_exit_code;
     vm_resources.invariant_tsc = builder_cfg.invariant_tsc;
     vm_resources.split_irqchip = builder_cfg.split_irqchip;

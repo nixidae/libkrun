@@ -114,6 +114,8 @@ pub struct VmResources {
     pub smbios_oem_strings: Option<Vec<String>>,
     /// Whether to enable nested virtualization.
     pub nested_enabled: bool,
+    /// Whether the vCPUs run in the TSO memory model (macOS only).
+    pub tso_enabled: bool,
     /// The process exit code when the guest resets instead of powering off.
     pub reset_exit_code: Option<u8>,
     /// Whether to expose the host's invariant TSC capability.
@@ -276,6 +278,7 @@ mod tests {
             external_kernel: None,
             smbios_oem_strings: None,
             nested_enabled: false,
+            tso_enabled: false,
             reset_exit_code: None,
             invariant_tsc: false,
             split_irqchip: false,
