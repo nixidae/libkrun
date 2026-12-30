@@ -705,7 +705,17 @@ impl PassthroughFs {
             } else {
                 None
             };
-            self.open_inode(inode, flags as i32)?
+            // CAP_FOWNER in a user namespace covers only files whose owner
+            // is mapped into it, so O_NOATIME can still fail with EPERM.
+            match self.open_inode(inode, flags as i32) {
+                Err(e)
+                    if e.raw_os_error() == Some(libc::EPERM)
+                        && flags & (libc::O_NOATIME as u32) != 0 =>
+                {
+                    self.open_inode(inode, (flags & !(libc::O_NOATIME as u32)) as i32)?
+                }
+                result => result?,
+            }
         };
         let mut opts = OpenOptions::empty();
         match self.cfg.cache_policy {
