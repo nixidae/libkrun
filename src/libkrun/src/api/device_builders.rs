@@ -912,6 +912,21 @@ impl<'vmm> FsDevice<'vmm> {
         }
         Ok(())
     }
+
+    /// Answer the ioctls Rosetta for Linux sends to the share that holds it, as
+    /// Virtualization.framework does. Share the host's
+    /// `/Library/Apple/usr/libexec/oah/RosettaLinux` and run the vCPUs in the TSO memory model
+    /// with [`crate::VmmBuilder::tso`]: this device reports TSO to Rosetta without setting it.
+    /// macOS only; elsewhere, and on a NullFs device, returns `ConfigurationError::InvalidArg`.
+    pub fn set_rosetta(&mut self, enabled: bool) -> Result<(), ConfigurationError> {
+        if !self.inner.lock().unwrap().set_rosetta(enabled) {
+            return Err(ConfigurationError::invalid_arg(
+                "enabled",
+                "only a share of a host directory on macOS answers Rosetta",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
