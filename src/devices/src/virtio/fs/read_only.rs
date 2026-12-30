@@ -114,7 +114,10 @@ impl FileSystem for PassthroughFsRo {
     }
 
     fn destroy(&self) {
-        self.inner.destroy()
+        match &self.allowlist {
+            Some(allowlist) => allowlist.destroy(|| self.inner.destroy()),
+            None => self.inner.destroy(),
+        }
     }
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
@@ -128,11 +131,14 @@ impl FileSystem for PassthroughFsRo {
     }
 
     fn forget(&self, ctx: Context, inode: Inode, count: u64) {
-        self.inner.forget(ctx, inode, count)
+        self.batch_forget(ctx, vec![(inode, count)])
     }
 
     fn batch_forget(&self, ctx: Context, requests: Vec<(Inode, u64)>) {
-        self.inner.batch_forget(ctx, requests)
+        match &self.allowlist {
+            Some(allowlist) => allowlist.forget(requests, |r| self.inner.batch_forget(ctx, r)),
+            None => self.inner.batch_forget(ctx, requests),
+        }
     }
 
     fn getattr(

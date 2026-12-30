@@ -15,6 +15,10 @@
 // directory misses and the file has changed, so a host adds paths while
 // the guest runs by appending them. The guest's kernel may hold a negative
 // dentry for a name it looked up before: the guest drops its caches.
+//
+// Each line ends with a newline. Text after the last newline is an entry that
+// is still being written, and is left out: the start of a path names a
+// directory above it. A file read again cannot allow the whole share.
 
 use std::collections::HashMap;
 use std::fs;
@@ -168,7 +172,9 @@ fn signature(file: &Path) -> io::Result<Signature> {
 }
 
 fn read(file: &Path) -> io::Result<Vec<PathBuf>> {
-    Ok(fs::read_to_string(file)?
+    let text = fs::read_to_string(file)?;
+    let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+    Ok(whole
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -336,6 +342,20 @@ impl Allowlist {
         Ok(Unchanging(state))
     }
 
+    /// Runs `forget` for the inodes that are not recorded as partial.
+    ///
+    /// A partial directory keeps its inode, and with it its one record: a guest that looks it up
+    /// and forgets it again and again would otherwise add a record each time.
+    pub fn forget(&self, requests: Vec<(Inode, u64)>, forget: impl FnOnce(Vec<(Inode, u64)>)) {
+        let state = self.state.read().unwrap();
+        forget(
+            requests
+                .into_iter()
+                .filter(|(inode, _)| !state.partial.contains_key(inode))
+                .collect(),
+        )
+    }
+
     /// The state to list directory `inode` with, read again first if the file changed.
     fn listing(&self, inode: Inode) -> RwLockReadGuard<'_, State> {
         let state = self.state.read().unwrap();
@@ -359,6 +379,10 @@ impl Allowlist {
             return false;
         }
         match read(file).and_then(|paths| tree(&self.root, paths)) {
+            Ok(tree) if tree.allowed && !state.tree.allowed => {
+                log::warn!("allowlist {}: names the share's root", file.display());
+                false
+            }
             Ok(tree) => {
                 state.tree = tree;
                 state.signature = Some(now);
@@ -373,7 +397,15 @@ impl Allowlist {
 
     /// Forgets the inodes of an earlier activation, whose numbers the next one gives out again.
     pub fn reset(&self) {
-        self.state.write().unwrap().partial = HashMap::from([(ROOT_ID, Vec::new())]);
+        self.destroy(|| ());
+    }
+
+    /// Runs `destroy`, which drops every inode of the share, and drops their records with them. No
+    /// lookup runs meanwhile.
+    pub fn destroy(&self, destroy: impl FnOnce()) {
+        let mut state = self.state.write().unwrap();
+        destroy();
+        state.partial = HashMap::from([(ROOT_ID, Vec::new())]);
     }
 }
 
@@ -413,6 +445,10 @@ mod tests {
     use std::io::Write;
 
     impl Allowlist {
+        pub fn partial_directories(&self) -> usize {
+            self.state.read().unwrap().partial.len()
+        }
+
         fn visibility(&self, parent: Inode, name: &[u8]) -> Visibility {
             self.state.read().unwrap().visibility(parent, name)
         }
@@ -454,6 +490,28 @@ mod tests {
             list.visibility(ROOT_ID, b"store"),
             Visibility::Shown { partial: true }
         );
+    }
+
+    #[test]
+    fn an_entry_counts_once_its_line_is_whole() {
+        let dir = utils::tempdir::TempDir::new().unwrap();
+        let root = dir.as_path();
+        let file = root.join("paths");
+        let line = |name: &str| format!("{}/store/{name}\n", root.display());
+        fs::write(&file, line("aaa")).unwrap();
+        let list = Allowlist::from_file(root, &file).unwrap();
+        list.record(ROOT_ID, b"store", 7);
+        let shown = |name: &[u8]| list.lookup(7, name, || found(9)).is_ok();
+        let mut append = fs::OpenOptions::new().append(true).open(&file).unwrap();
+
+        write!(append, "{}/store/", root.display()).unwrap();
+        assert!(!shown(b"bbb"));
+        assert!(shown(b"aaa"));
+        writeln!(append, "ccc").unwrap();
+        assert!(shown(b"ccc"));
+        assert!(!shown(b"bbb"));
+        writeln!(append, "{}", root.display()).unwrap();
+        assert!(!shown(b"bbb"));
     }
 
     #[test]
@@ -722,7 +780,9 @@ mod tests {
                     let store = share.lookup(ROOT_ID, "store").unwrap();
                     assert_eq!(store, next);
                 });
-                share.fs.forget(CTX, next, 1);
+                // The directory keeps its inode until the guest mounts the share again.
+                share.fs.destroy();
+                share.fs.init(FsOptions::empty()).unwrap();
             }
             assert!(share.dir.as_path().join("store/000-hidden").exists());
         }

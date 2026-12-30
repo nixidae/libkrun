@@ -69,6 +69,18 @@ impl PassthroughFsFiltered {
             .map(|a| a.change(inodes))
             .transpose()
     }
+
+    /// `change` for an open with `flags`: O_TMPFILE makes a file in the directory it opens.
+    fn change_by_open(&self, inode: Inode, flags: u32) -> io::Result<Option<Unchanging<'_>>> {
+        #[cfg(not(target_os = "windows"))]
+        let o_accmode = libc::O_ACCMODE;
+        #[cfg(target_os = "windows")]
+        let o_accmode = fs_utils::O_ACCMODE;
+        if flags as i32 & o_accmode == libc::O_RDONLY {
+            return Ok(None);
+        }
+        self.change(&[inode])
+    }
 }
 
 impl FileSystem for PassthroughFsFiltered {
@@ -80,7 +92,10 @@ impl FileSystem for PassthroughFsFiltered {
     }
 
     fn destroy(&self) {
-        self.inner.destroy()
+        match &self.allowlist {
+            Some(allowlist) => allowlist.destroy(|| self.inner.destroy()),
+            None => self.inner.destroy(),
+        }
     }
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
@@ -94,11 +109,14 @@ impl FileSystem for PassthroughFsFiltered {
     }
 
     fn forget(&self, ctx: Context, inode: Inode, count: u64) {
-        self.inner.forget(ctx, inode, count)
+        self.batch_forget(ctx, vec![(inode, count)])
     }
 
     fn batch_forget(&self, ctx: Context, requests: Vec<(Inode, u64)>) {
-        self.inner.batch_forget(ctx, requests)
+        match &self.allowlist {
+            Some(allowlist) => allowlist.forget(requests, |r| self.inner.batch_forget(ctx, r)),
+            None => self.inner.batch_forget(ctx, requests),
+        }
     }
 
     fn getattr(
@@ -208,6 +226,7 @@ impl FileSystem for PassthroughFsFiltered {
         kill_priv: bool,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
+        let _unchanging = self.change_by_open(inode, flags)?;
         self.inner.open(ctx, inode, kill_priv, flags)
     }
 
@@ -348,6 +367,7 @@ impl FileSystem for PassthroughFsFiltered {
         inode: Inode,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
+        let _unchanging = self.change_by_open(inode, flags)?;
         self.inner.opendir(ctx, inode, flags)
     }
 
@@ -562,5 +582,53 @@ mod tests {
         assert!(root.join("way/hidden").exists());
         assert!(mkdir(open, c"new").is_ok());
         assert!(root.join("way/open/new").is_dir());
+
+        #[cfg(target_os = "linux")]
+        {
+            let flags = (libc::O_TMPFILE | libc::O_RDWR) as u32;
+            let open_errors = [
+                share.open(CTX, way, false, flags).err(),
+                share.opendir(CTX, way, flags).err(),
+            ];
+            for err in open_errors {
+                let err = err.expect("a file made in a partial directory");
+                assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+            }
+            assert!(share.open(CTX, open, false, flags).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_partial_directory_keeps_its_inode() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.as_path();
+        fs::create_dir_all(root.join("way/open")).unwrap();
+        fs::write(root.join("paths"), "way/open\n").unwrap();
+        let cfg = passthrough::Config {
+            root_dir: root.to_path_buf(),
+            ..Default::default()
+        };
+        let list = Allowlist::from_file(root, &root.join("paths")).unwrap();
+        let share = PassthroughFsFiltered::new(
+            cfg,
+            Arc::new(InodeAllocator::new()),
+            Some(Arc::new(list)),
+            Duration::ZERO,
+        )
+        .unwrap();
+        share.init(FsOptions::empty()).unwrap();
+        let way = share.lookup(CTX, fuse::ROOT_ID, c"way").unwrap().inode;
+        let open = share.lookup(CTX, way, c"open").unwrap().inode;
+        share.batch_forget(CTX, vec![(way, 1), (open, 1), (fuse::ROOT_ID, 9)]);
+        assert_eq!(share.lookup(CTX, fuse::ROOT_ID, c"way").unwrap().inode, way);
+        assert_ne!(share.lookup(CTX, way, c"open").unwrap().inode, open);
+
+        let list = share.allowlist.as_ref().unwrap();
+        for _ in 0..10 {
+            share.destroy();
+            share.init(FsOptions::empty()).unwrap();
+            share.lookup(CTX, fuse::ROOT_ID, c"way").unwrap();
+        }
+        assert_eq!(list.partial_directories(), 2);
     }
 }
