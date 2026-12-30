@@ -11,6 +11,8 @@ use nix::sys::socket::{
     AddressFamily, Backlog, MsgFlags, Shutdown, SockFlag, SockType, UnixAddr, accept, bind,
     connect, listen, recv, send, shutdown, socket,
 };
+#[cfg(target_os = "macos")]
+use nix::sys::socket::{setsockopt, sockopt};
 
 use super::super::defs;
 use super::super::muxer::{MuxerRx, push_packet};
@@ -46,13 +48,14 @@ pub(crate) fn create_socket(id: u64) -> Result<PlatformHandle, ProxyError> {
     };
 
     #[cfg(target_os = "macos")]
-    set_nosigpipe(&fd);
+    prepare_stream(&fd);
 
     Ok(fd)
 }
 
+/// macOS setup for every stream socket, the accepted ones too.
 #[cfg(target_os = "macos")]
-fn set_nosigpipe(fd: &OwnedFd) {
+fn prepare_stream(fd: &OwnedFd) {
     // nix doesn't provide an abstraction for SO_NOSIGPIPE, fall back to libc.
     let option_value: libc::c_int = 1;
     unsafe {
@@ -64,6 +67,18 @@ fn set_nosigpipe(fd: &OwnedFd) {
             std::mem::size_of_val(&option_value) as libc::socklen_t,
         )
     };
+
+    // macOS gives an AF_UNIX stream 8 KiB each way
+    // (net.local.stream.sendspace), and the sender's buffer bounds the flow.
+    // One 64 KiB packet is then eight sends and eight wakeups: a socketpair
+    // moves 14.5 Gbit/s, and 208.6 with 1 MiB on the sender.
+    const BUFFER: usize = 1024 * 1024;
+    if let Err(e) = setsockopt(fd, sockopt::SndBuf, &BUFFER) {
+        warn!("couldn't set SO_SNDBUF: {e}");
+    }
+    if let Err(e) = setsockopt(fd, sockopt::RcvBuf, &BUFFER) {
+        warn!("couldn't set SO_RCVBUF: {e}");
+    }
 }
 
 pub(crate) fn switch_to_connected(proxy: &mut super::UnixProxy) {
@@ -574,7 +589,7 @@ pub(crate) fn process_acceptor_event(
                 // The guest can keep writing after the host side stops, and the
                 // host side may be gone by then: report EPIPE, don't raise SIGPIPE.
                 #[cfg(target_os = "macos")]
-                set_nosigpipe(&new_fd);
+                prepare_stream(&new_fd);
                 update.new_proxy = Some((
                     proxy.peer_port,
                     new_fd,
