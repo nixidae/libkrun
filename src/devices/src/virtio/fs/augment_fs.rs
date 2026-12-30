@@ -47,6 +47,20 @@ const VIRTUAL_HANDLE: Handle = 0;
 /// Persistent virtual entries never change.
 const VIRTUAL_TIMEOUT: Duration = Duration::MAX;
 
+/// Refuses a `name` that leaves its directory, or that names no entry of it.
+///
+/// Every request that names an entry comes through `AugmentFs`, and the passthrough hands the name
+/// to the host as it is, where `..` or a `/` reaches any file the server can open. The guest's
+/// kernel sends neither: it splits a path itself, and looks up `.` and `..` only for
+/// `EXPORT_SUPPORT`, which the server does not offer.
+fn component(name: &CStr) -> io::Result<()> {
+    match name.to_bytes() {
+        b"" | b"." | b".." => Err(linux_errno::einval()),
+        name if name.contains(&b'/') => Err(linux_errno::einval()),
+        _ => Ok(()),
+    }
+}
+
 /// Overlay that injects virtual inodes into an inner `FileSystem`.
 pub struct AugmentFs<T> {
     inner: T,
@@ -162,6 +176,7 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
     }
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+        component(name)?;
         let key = (parent, CString::from(name));
         let inode = self.name_to_inode.read().unwrap().get(&key).copied();
         if let Some(inode) = inode {
@@ -243,6 +258,7 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         name: &CStr,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        component(name)?;
         self.inner.symlink(ctx, linkname, parent, name, extensions)
     }
 
@@ -256,6 +272,7 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        component(name)?;
         self.inner
             .mknod(ctx, inode, name, mode, rdev, umask, extensions)
     }
@@ -269,6 +286,7 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        component(name)?;
         let key = (parent, CString::from(name));
         if self.name_to_inode.read().unwrap().contains_key(&key) {
             return Err(linux_errno::eexist());
@@ -277,10 +295,12 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
     }
 
     fn unlink(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
+        component(name)?;
         self.inner.unlink(ctx, parent, name)
     }
 
     fn rmdir(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
+        component(name)?;
         self.inner.rmdir(ctx, parent, name)
     }
 
@@ -293,6 +313,8 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         newname: &CStr,
         flags: u32,
     ) -> io::Result<()> {
+        component(oldname)?;
+        component(newname)?;
         self.inner
             .rename(ctx, olddir, oldname, newdir, newname, flags)
     }
@@ -304,6 +326,7 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         newparent: Inode,
         newname: &CStr,
     ) -> io::Result<Entry> {
+        component(newname)?;
         if self.is_virtual(inode) {
             return Err(linux_errno::eperm());
         }
@@ -347,6 +370,7 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
+        component(name)?;
         self.inner
             .create(ctx, parent, name, mode, kill_priv, flags, umask, extensions)
     }

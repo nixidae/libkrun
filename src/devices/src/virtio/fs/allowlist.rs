@@ -500,6 +500,7 @@ mod tests {
 
         use utils::tempdir::TempDir;
 
+        use super::super::super::augment_fs::AugmentFs;
         use super::super::super::filesystem::FsOptions;
         use super::super::super::inode_alloc::InodeAllocator;
         use super::super::super::passthrough;
@@ -603,6 +604,28 @@ mod tests {
                 assert_eq!(err.raw_os_error(), linux_errno::enoent().raw_os_error());
             }
             assert_eq!(share.inodes.next(), before + 1);
+        }
+
+        /// No guest kernel sends such a name, but a guest that runs its own can.
+        #[test]
+        fn a_name_that_is_a_path_reaches_no_hidden_file() {
+            let share = share();
+            let guest = AugmentFs::new(share.fs, &share.inodes, Vec::new(), None);
+            let look = |parent, name| guest.lookup(CTX, parent, name).map(|entry| entry.inode);
+            let store = look(ROOT_ID, c"store").unwrap();
+            let shown = look(store, c"zzz-shown").unwrap();
+            let absolute = share.dir.as_path().join("store/000-hidden");
+            let absolute = CString::new(absolute.to_str().unwrap()).unwrap();
+            for (parent, name) in [
+                (shown, c"../000-hidden"),
+                (shown, c".."),
+                (ROOT_ID, c".."),
+                (shown, &absolute),
+            ] {
+                let err = look(parent, name).expect_err("a name outside its directory");
+                assert_eq!(err.raw_os_error(), linux_errno::einval().raw_os_error());
+            }
+            assert!(look(shown, c"file").is_ok());
         }
 
         /// One thread looks the partial directory up while the others use the inode number it is
