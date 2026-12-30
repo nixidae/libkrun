@@ -3,7 +3,7 @@ use crossbeam_channel::Sender;
 use std::cmp;
 use std::io::Write;
 use std::mem::offset_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -20,6 +20,7 @@ use super::super::{
     QueueConfig, VirtioDevice, VirtioShmRegion,
 };
 use super::ExportTable;
+use super::allowlist::Allowlist;
 use super::augment_fs::AugmentFs;
 use super::descriptor_utils::{Reader, Writer};
 use super::inode_alloc::InodeAllocator;
@@ -138,6 +139,7 @@ pub struct Fs {
     shm_region: Option<DeviceShm>,
     passthrough_cfg: Option<passthrough::Config>,
     read_only: bool,
+    allowlist: Option<Arc<Allowlist>>,
     virtual_entries: Vec<VirtualDirEntry<'static>>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
@@ -181,6 +183,7 @@ impl Fs {
             shm_region: None,
             passthrough_cfg: fs_cfg,
             read_only,
+            allowlist: None,
             virtual_entries,
             worker_thread: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
@@ -302,6 +305,20 @@ impl Fs {
         true
     }
 
+    /// Shows the guest only the paths `file` lists of this read-only share,
+    /// and reads `file` again when it changes: see `allowlist`. False for a
+    /// writable share and for one with no host directory.
+    pub fn set_allowlist_file(&mut self, file: &Path) -> std::io::Result<bool> {
+        let Some(cfg) = self.passthrough_cfg.as_ref() else {
+            return Ok(false);
+        };
+        if !self.read_only {
+            return Ok(false);
+        }
+        self.allowlist = Some(Arc::new(Allowlist::from_file(&cfg.root_dir, file)?));
+        Ok(true)
+    }
+
     pub fn set_export_table(&mut self, export_table: ExportTable) -> Option<u64> {
         static FS_UNIQUE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -417,13 +434,17 @@ impl VirtioDevice for Fs {
 
         let inode_alloc = Arc::new(InodeAllocator::new());
         let virtual_entries = self.virtual_entries.clone();
+        if let Some(allowlist) = &self.allowlist {
+            allowlist.reset();
+        }
         let server = match &self.passthrough_cfg {
             Some(cfg) if self.read_only => {
-                let inner =
-                    PassthroughFsRo::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
+                let inner = PassthroughFsRo::new(cfg.clone(), inode_alloc.clone())
+                    .map_err(|e| {
                         error!("virtio_fs: failed to create passthrough fs: {e}");
                         ActivateError::BadActivate
-                    })?;
+                    })?
+                    .with_allowlist(self.allowlist.clone());
                 FsServer::ReadOnly(Server::new(AugmentFs::new(
                     inner,
                     &inode_alloc,

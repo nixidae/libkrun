@@ -18,6 +18,7 @@ use std::time::Duration;
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
 
+use super::allowlist::Allowlist;
 use super::filesystem::{
     Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, ListxattrReply,
     OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
@@ -55,13 +56,21 @@ fn read_only_open_flags(flags: u32) -> io::Result<u32> {
 
 pub struct PassthroughFsRo {
     inner: PassthroughFs,
+    allowlist: Option<Arc<Allowlist>>,
 }
 
 impl PassthroughFsRo {
     pub fn new(cfg: passthrough::Config, inode_alloc: Arc<InodeAllocator>) -> io::Result<Self> {
         Ok(Self {
             inner: PassthroughFs::new(cfg, inode_alloc)?,
+            allowlist: None,
         })
+    }
+
+    /// Show only the paths `allowlist` names.
+    pub fn with_allowlist(mut self, allowlist: Option<Arc<Allowlist>>) -> Self {
+        self.allowlist = allowlist;
+        self
     }
 }
 
@@ -82,7 +91,11 @@ impl FileSystem for PassthroughFsRo {
     }
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
-        self.inner.lookup(ctx, parent, name)
+        let lookup = || self.inner.lookup(ctx, parent, name);
+        match &self.allowlist {
+            Some(allowlist) => allowlist.lookup(parent, name.to_bytes(), lookup),
+            None => lookup(),
+        }
     }
 
     fn forget(&self, ctx: Context, inode: Inode, count: u64) {
@@ -209,8 +222,14 @@ impl FileSystem for PassthroughFsRo {
     where
         F: FnMut(DirEntry) -> io::Result<usize>,
     {
-        self.inner
-            .readdir(ctx, inode, handle, size, offset, add_entry)
+        match &self.allowlist {
+            Some(allowlist) => {
+                allowlist.readdir(&self.inner, ctx, inode, handle, size, offset, add_entry)
+            }
+            None => self
+                .inner
+                .readdir(ctx, inode, handle, size, offset, add_entry),
+        }
     }
 
     fn readdirplus<F>(
@@ -225,8 +244,14 @@ impl FileSystem for PassthroughFsRo {
     where
         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
     {
-        self.inner
-            .readdirplus(ctx, inode, handle, size, offset, add_entry)
+        match &self.allowlist {
+            Some(allowlist) => {
+                allowlist.readdirplus(&self.inner, ctx, inode, handle, size, offset, add_entry)
+            }
+            None => self
+                .inner
+                .readdirplus(ctx, inode, handle, size, offset, add_entry),
+        }
     }
 
     fn fsyncdir(

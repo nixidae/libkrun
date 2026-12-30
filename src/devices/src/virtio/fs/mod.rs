@@ -5,6 +5,7 @@
 //! completes in the notifying vCPU thread.
 //! Hiprio and normal requests use a worker and retain interrupt completions.
 
+mod allowlist;
 mod augment_fs;
 mod device;
 #[allow(dead_code)]
