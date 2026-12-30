@@ -510,8 +510,8 @@ typedef void (*krun_fs_device_set_dax_window_size_fn)(KrunFsDevice handle, uint6
  * and disables attribute caching because ownership depends on the requester.
  * `LinuxSimplifiedFixedOwner` also disables xattrs and idmaps, but keeps attribute
  * caching, and needs an owner from [`set_fixed_owner`](Self::set_fixed_owner).
- * Selecting `LinuxSimplified` on a Linux host, or `LinuxSimplifiedFixedOwner` on a host
- * other than macOS or Linux, returns `ConfigurationError::InvalidArg` without changing the device configuration.
+ * Under both, a Linux host creates every file as the user running libkrun.
+ * Selecting `LinuxSimplifiedFixedOwner` on a host other than macOS or Linux returns `ConfigurationError::InvalidArg` without changing the device configuration.
  * Selecting the semantics again clears the fixed owner.
  * A NullFs device has no host permission semantics and returns `ConfigurationError::InvalidArg`.
  */
@@ -562,6 +562,58 @@ typedef KrunResult (*krun_fs_device_set_cache_policy_fn)(KrunFsDevice handle, ui
  */
 KrunResult krun_fs_device_set_cache_timeouts(KrunFsDevice handle, uint32_t entry_timeout_ms, uint32_t attr_timeout_ms, KrunError* err_out);
 typedef KrunResult (*krun_fs_device_set_cache_timeouts_fn)(KrunFsDevice handle, uint32_t entry_timeout_ms, uint32_t attr_timeout_ms, KrunError* err_out);
+
+/**
+ * Show the guest only the paths listed in `path`, one per line, of this
+ * share.
+ *
+ * A listed path is absolute and below the share's root, or relative to
+ * it. A directory above a listed path shows only the names that lead to
+ * one; a listed path and everything below it are shared unchanged. A host
+ * can share its whole Nix store this way and list one closure (a
+ * `closureInfo`'s `store-paths`).
+ *
+ * When a lookup misses and the file has changed, the device reads it
+ * again, so a host shows the guest more paths while it runs by
+ * appending them. The guest's kernel may keep a negative dentry for a
+ * name it looked up before; dropping the guest's caches clears it.
+ *
+ * On a writable share the guest may also not add, remove or rename a
+ * name in a directory above a listed path, nor change its attributes
+ * (EACCES); below a listed path it writes as the host's permissions
+ * allow. A file's parent can be shared this way with the file alone.
+ *
+ * A NullFs device or a file that cannot be read returns
+ * `ConfigurationError::InvalidArg`.
+ */
+KrunResult krun_fs_device_set_allowlist_file(KrunFsDevice handle, KrunPath path, KrunError* err_out);
+typedef KrunResult (*krun_fs_device_set_allowlist_file_fn)(KrunFsDevice handle, KrunPath path, KrunError* err_out);
+
+/**
+ * Let the guest cache a lookup that finds nothing for `millis` milliseconds: a name missing
+ * from the host directory, or one the allowlist hides. Zero, the default, sends every such
+ * lookup to the host again, which a compiler's include search or a shell's `PATH` search
+ * repeats many thousands of times. [`set_cache_timeouts`](Self::set_cache_timeouts) is for
+ * the names a lookup finds.
+ *
+ * virtio-fs has no queue for the host to drop a guest's cached entry, so a name that appears
+ * later, in the directory or appended to the allowlist, stays missing in the guest until its
+ * entry expires. Use it where names do not appear while the guest runs.
+ *
+ * A NullFs device returns `ConfigurationError::InvalidArg`.
+ */
+KrunResult krun_fs_device_set_negative_timeout_ms(KrunFsDevice handle, uint64_t millis, KrunError* err_out);
+typedef KrunResult (*krun_fs_device_set_negative_timeout_ms_fn)(KrunFsDevice handle, uint64_t millis, KrunError* err_out);
+
+/**
+ * Answer the ioctls Rosetta for Linux sends to the share that holds it, as
+ * Virtualization.framework does. Share the host's
+ * `/Library/Apple/usr/libexec/oah/RosettaLinux` and run the vCPUs in the TSO memory model
+ * with [`crate::VmmBuilder::tso`]: this device reports TSO to Rosetta without setting it.
+ * macOS only; elsewhere, and on a NullFs device, returns `ConfigurationError::InvalidArg`.
+ */
+KrunResult krun_fs_device_set_rosetta(KrunFsDevice handle, bool enabled, KrunError* err_out);
+typedef KrunResult (*krun_fs_device_set_rosetta_fn)(KrunFsDevice handle, bool enabled, KrunError* err_out);
 
 void krun_fs_device_destroy(KrunFsDevice handle);
 typedef void (*krun_fs_device_destroy_fn)(KrunFsDevice handle);
@@ -834,6 +886,13 @@ typedef KrunResult (*krun_vmm_builder_add_serial_console_fn)(KrunVmmBuilder hand
 
 void krun_vmm_builder_nested_virt(KrunVmmBuilder handle, bool enabled);
 typedef void (*krun_vmm_builder_nested_virt_fn)(KrunVmmBuilder handle, bool enabled);
+
+/**
+ * Run the vCPUs in the TSO memory model, which translated x86 code such as Rosetta's
+ * expects. Only Hypervisor.framework on Apple silicon offers it, from macOS 15.
+ */
+KrunResult krun_vmm_builder_tso(KrunVmmBuilder handle, bool enabled, KrunError* err_out);
+typedef KrunResult (*krun_vmm_builder_tso_fn)(KrunVmmBuilder handle, bool enabled, KrunError* err_out);
 
 /**
  * Exit the process with `code` when the guest resets instead of
